@@ -222,7 +222,10 @@ function renameWithRetry(from: string, to: string): void {
  * Persist a file atomically: write a unique sibling temp file, fsync it, then
  * rename it over the target. A crash can never leave a half-written settings.
  */
-export function writeFileAtomic(filePath: string, contents: string): void {
+export function writeFileAtomic(
+  filePath: string,
+  contents: string | Uint8Array,
+): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()

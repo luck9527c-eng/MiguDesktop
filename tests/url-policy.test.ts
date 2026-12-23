@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyUrl,
   isAuthPopupHost,
+  isMiguAuthRelayUrl,
   isMiguHost,
 } from '../src/shared/url-policy';
 
@@ -29,6 +30,28 @@ describe('URL policy host helpers', () => {
     expect(isAuthPopupHost('auth.alipay.com')).toBe(true);
     expect(isAuthPopupHost('evil-open.weixin.qq.com.attacker.test')).toBe(false);
     expect(isAuthPopupHost('fakeweibo.com')).toBe(false);
+  });
+
+  it('allows only the official y.migu.cn and music.migu.cn SSO relay paths', () => {
+    expect(
+      isMiguAuthRelayUrl(
+        'https://y.migu.cn/app/v3/p/api/auth/index.html?callbackURL=https%3A%2F%2Fmusic.migu.cn%2Fv5%2F',
+      ),
+    ).toBe(true);
+    expect(
+      isMiguAuthRelayUrl(
+        'https://music.migu.cn/app/v3/p/api/auth/?token=abc',
+      ),
+    ).toBe(true);
+    expect(
+      isMiguAuthRelayUrl(
+        'https://music.migu.cn/app/v3/p/api/auth?token=abc',
+      ),
+    ).toBe(true);
+    expect(isMiguAuthRelayUrl('http://y.migu.cn/app/v3/p/api/auth/index.html')).toBe(false);
+    expect(isMiguAuthRelayUrl('https://y.migu.cn/app/v3/p/other')).toBe(false);
+    expect(isMiguAuthRelayUrl('https://music.migu.cn/app/v3/p/other')).toBe(false);
+    expect(isMiguAuthRelayUrl('https://y.migu.cn.evil.com/app/v3/p/api/auth/index.html')).toBe(false);
   });
 });
 

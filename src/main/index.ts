@@ -6,6 +6,7 @@ import {
   Menu,
   dialog,
   globalShortcut,
+  safeStorage,
   session,
   shell,
 } from 'electron';
@@ -53,7 +54,13 @@ import {
   resolveMiguLyricsRedirectUrl,
   type LimitedResponseLike,
 } from '../shared/security-policy';
+import { AuthManager, CLEAR_PAC_MTOKEN_URL_PATTERN } from './auth-manager';
+import { createAuthLoginWindow } from './auth-login-window';
 import { ConfigStore } from './config-store';
+import {
+  AUTH_CREDENTIALS_FILE_NAME,
+  CredentialStore,
+} from './credential-store';
 import { registerIpcHandlers, type IpcRuntime } from './ipc-handlers';
 import {
   planLyricsWindowSync,
@@ -185,6 +192,10 @@ async function bootstrap(): Promise<void> {
   const configStore = new ConfigStore(
     path.join(app.getPath('userData'), SETTINGS_FILE_NAME),
   );
+  const credentialStore = new CredentialStore({
+    filePath: path.join(app.getPath('userData'), AUTH_CREDENTIALS_FILE_NAME),
+    safeStorage,
+  });
   let settings: Settings = configStore.load();
   let playbackState: PlaybackState = createIdlePlaybackState();
   let lyricsState: LyricsState = createIdleLyricsState();
@@ -203,6 +214,8 @@ async function bootstrap(): Promise<void> {
   let shortcutManager!: ShortcutManager;
   let updaterManager!: UpdaterManager;
   let startupManager!: StartupManager;
+  let authManager: AuthManager | null = null;
+  let authFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let shutdownPrepared = false;
 
   function handleSessionShutdown(): void {
@@ -228,6 +241,20 @@ async function bootstrap(): Promise<void> {
     }
     if (shutdownPrepared) return;
     shutdownPrepared = true;
+    if (authFallbackTimer !== null) {
+      clearTimeout(authFallbackTimer);
+      authFallbackTimer = null;
+    }
+    try {
+      authManager?.dispose();
+    } catch {
+      // Ignore auth manager disposal failures during shutdown.
+    }
+    try {
+      void appSession.cookies.flushStore().catch(() => undefined);
+    } catch {
+      // Ignore cookie flush failures during shutdown.
+    }
     try {
       shortcutManager?.dispose();
     } catch {
@@ -920,6 +947,7 @@ async function bootstrap(): Promise<void> {
     },
     clearWebData: async () => {
       try {
+        authManager?.clearSavedCredentials();
         await mainWindowController.clearWebSession();
         applyPlaybackUpdate(createIdlePlaybackState());
         lyricsRequestSeq += 1;
@@ -1088,6 +1116,74 @@ async function bootstrap(): Promise<void> {
 
   registerIpcHandlers(runtime, updaterManager);
 
+  const authLogPath = path.join(app.getPath('userData'), 'auth.log');
+  const writeAuthLog = (level: 'INFO' | 'WARN', message: string): void => {
+    try {
+      let existingSize = 0;
+      try {
+        existingSize = fs.statSync(authLogPath).size;
+      } catch {
+        existingSize = 0;
+      }
+      if (existingSize > 128 * 1024) {
+        const rawTail = fs.readFileSync(authLogPath).subarray(-64 * 1024);
+        const firstNewline = rawTail.indexOf(0x0a);
+        const tail =
+          firstNewline !== -1 && firstNewline + 1 < rawTail.length
+            ? rawTail.subarray(firstNewline + 1)
+            : rawTail;
+        fs.writeFileSync(authLogPath, tail);
+      }
+      fs.appendFileSync(
+        authLogPath,
+        `${new Date().toISOString()} [${level}] ${message}\n`,
+        'utf8',
+      );
+    } catch {
+      // File logging must never break auth handling.
+    }
+  };
+
+  authManager = new AuthManager({
+    cookies: appSession.cookies,
+    credentialStore,
+    fetch: (url, init) => appSession.fetch(url, init),
+    getMainWindowWebContents: () =>
+      mainWindowController ? mainWindowController.getWebContents() : null,
+    reloadMainWindow: () => mainWindowController?.reload(),
+    createLoginWindow: (options) =>
+      createAuthLoginWindow({
+        show: options.show,
+        url: options.url,
+        userAgent,
+        onLog: (msg) => {
+          console.warn(`[MiguDesktop] ${msg}`);
+          writeAuthLog('WARN', `[MiguDesktop] ${msg}`);
+        },
+      }),
+    logger: {
+      info: (message) => {
+        console.info(message);
+        writeAuthLog('INFO', message);
+      },
+      warn: (message) => {
+        console.warn(message);
+        writeAuthLog('WARN', message);
+      },
+    },
+  });
+  appSession.webRequest.onBeforeRequest(
+    { urls: [CLEAR_PAC_MTOKEN_URL_PATTERN] },
+    (_details, callback) => {
+      try {
+        authManager?.handleExplicitLogout();
+      } catch {
+        // Credential bookkeeping must not block the explicit logout request.
+      }
+      callback({});
+    },
+  );
+
   mainWindowController = new MainWindowController({
     preloadPath: path.join(preloadDir, 'migu-bridge.js'),
     assetsDir,
@@ -1112,7 +1208,23 @@ async function bootstrap(): Promise<void> {
     onToggleMiniPlayer: () => toggleMiniPlayerMode(),
     onOpenSettings: () => openSettingsWindow(),
     onCheckUpdates: () => openSettingsAndCheckUpdates(),
+    onAttachAuthWebContents: (webContents) => {
+      authManager?.attachLoginFrameObservers(webContents);
+    },
   });
+
+  const startAuthMaintenance = (): void => {
+    if (authFallbackTimer !== null) {
+      clearTimeout(authFallbackTimer);
+      authFallbackTimer = null;
+    }
+    authManager?.start();
+  };
+  mainWindowController
+    .getWebContents()
+    .once('did-finish-load', startAuthMaintenance);
+  authFallbackTimer = setTimeout(startAuthMaintenance, 15_000);
+  authFallbackTimer.unref?.();
 
   app.on('before-quit', () => {
     prepareForShutdown();

@@ -28,7 +28,7 @@ import type {
   Settings,
   WindowBounds,
 } from '../shared/types';
-import { classifyUrl } from '../shared/url-policy';
+import { classifyUrl, isMiguAuthRelayUrl } from '../shared/url-policy';
 import { getBoundsDisplays } from './display';
 import {
   resolveWindowBounds,
@@ -86,6 +86,7 @@ export interface MainWindowOptions {
   onToggleMiniPlayer: () => void;
   onOpenSettings: () => void;
   onCheckUpdates: () => void;
+  onAttachAuthWebContents?: (webContents: WebContents) => void;
 }
 
 export class MainWindowController {
@@ -181,6 +182,11 @@ export class MainWindowController {
   }
 
   private attachWebContents(webContents: WebContents): void {
+    try {
+      this.options.onAttachAuthWebContents?.(webContents);
+    } catch (error) {
+      console.warn('[MiguDesktop] Failed to attach auth frame observers:', error);
+    }
     webContents.setWindowOpenHandler(({ url }) => this.handleWindowOpen(url));
 
     webContents.on('did-create-window', (child) => {
@@ -301,6 +307,11 @@ export class MainWindowController {
       // Ignore platforms without a menu bar.
     }
     child.webContents.setUserAgent(this.options.getUserAgent());
+    try {
+      this.options.onAttachAuthWebContents?.(child.webContents);
+    } catch (error) {
+      console.warn('[MiguDesktop] Failed to attach auth frame observers:', error);
+    }
     child.webContents.setWindowOpenHandler(({ url }) => {
       const decision = classifyUrl(url, HOME_URL);
       if (decision.kind === 'external') {
@@ -317,7 +328,11 @@ export class MainWindowController {
         event.preventDefault();
         return;
       }
-      if (decision.kind === 'auth-popup' || decision.kind === 'migu-internal') {
+      if (
+        decision.kind === 'auth-popup' ||
+        decision.kind === 'migu-internal' ||
+        isMiguAuthRelayUrl(decision.url)
+      ) {
         return;
       }
       event.preventDefault();

@@ -58,6 +58,27 @@ export function isMiguHost(hostname: string): boolean {
   return hostMatches(host, MIGU_ROOT_DOMAIN);
 }
 
+/**
+ * Official Migu SSO callback relays used by passport.migu.cn after password
+ * login before redirecting back to music.migu.cn/v5/.
+ */
+const AUTH_RELAY_HOSTS = new Set(['y.migu.cn', 'music.migu.cn']);
+
+export function isMiguAuthRelayUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.port !== '') return false;
+    return (
+      AUTH_RELAY_HOSTS.has(normalizeHostname(parsed.hostname)) &&
+      (parsed.pathname === '/app/v3/p/api/auth' ||
+        parsed.pathname.startsWith('/app/v3/p/api/auth/'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isDownloadClientRoute(rawRoute: string): boolean {
   let route = rawRoute.trim();
   if (!route) return false;
