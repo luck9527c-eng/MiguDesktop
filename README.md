@@ -8,7 +8,7 @@
 
 基于官方咪咕音乐 v5 网页版封装，补齐网页版缺失的**无损/至臻音质切换**、**内置任务栏歌词与悬浮桌面歌词**、**迷你播放器**、**系统托盘**与**全局快捷键**等原生桌面体验。
 
-[![Version](https://img.shields.io/badge/version-v1.0.2-F5226D?style=flat-square)](https://github.com/luck9527c-eng/MiguDesktop/releases)
+[![Version](https://img.shields.io/badge/version-v1.0.3-F5226D?style=flat-square)](https://github.com/luck9527c-eng/MiguDesktop/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D6?style=flat-square)](https://github.com/luck9527c-eng/MiguDesktop/releases)
 [![Electron](https://img.shields.io/badge/Electron-45.7-47848F?style=flat-square&logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)

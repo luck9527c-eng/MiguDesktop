@@ -1,7 +1,7 @@
 {
   "name": "migu-desktop",
   "productName": "MiguDesktop",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Unofficial Windows desktop shell for Migu Music with tray lifecycle, mini player, system media controls, global shortcuts and GitHub Releases updates.",
   "author": "MiguDesktop Contributors",
   "license": "UNLICENSED",
