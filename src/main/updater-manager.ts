@@ -23,12 +23,18 @@ export interface UpdaterManagerOptions {
   onStateChanged: (state: UpdateState) => void;
   openExternal: (url: string) => Promise<void>;
   onBeforeInstall: () => void;
+  onInstallFailed?: () => void;
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;
 }
 
 export class UpdaterManager {
   private state: UpdateState;
   private checkPromise: Promise<UpdateState> | null = null;
   private downloadPromise: Promise<UpdateState> | null = null;
+  private downloading = false;
+  private installing = false;
+  private installErrorCount = 0;
+  private updaterMetadataReady = false;
   private lastUpdaterError: unknown = null;
 
   constructor(private readonly options: UpdaterManagerOptions) {
@@ -50,14 +56,15 @@ export class UpdaterManager {
     });
 
     autoUpdater.on('update-available', (info) => {
+      const version = normalizeVersion(String(info.version ?? ''));
+      if (!version) return;
+      this.updaterMetadataReady = true;
       if (
         this.state.status === 'downloading' ||
         this.state.status === 'downloaded'
       ) {
         return;
       }
-      const version = normalizeVersion(String(info.version ?? ''));
-      if (!version) return;
       this.setState({
         status: 'available',
         latestVersion: version,
@@ -76,6 +83,7 @@ export class UpdaterManager {
       ) {
         return;
       }
+      this.updaterMetadataReady = false;
       const version =
         normalizeVersion(String(info.version ?? '')) || this.state.currentVersion;
       this.setState({
@@ -114,12 +122,32 @@ export class UpdaterManager {
 
     autoUpdater.on('error', (error) => {
       this.lastUpdaterError = error;
-      if (this.downloadPromise) {
+      if (this.installing) {
+        this.installErrorCount += 1;
+        this.installing = false;
         this.setState({
           status: 'error',
           progressPercent: 0,
-          errorMessage: `下载更新失败：${getErrorMessage(error)}。可点击“在浏览器打开 Release 页”手动下载安装包。`,
+          errorMessage: `安装更新失败：${getErrorMessage(error)}`,
         });
+        try {
+          this.options.onInstallFailed?.();
+        } catch (callbackError) {
+          console.warn(
+            '[MiguDesktop] Updater onInstallFailed callback failed:',
+            callbackError,
+          );
+        }
+        return;
+      }
+      if (this.downloading || this.downloadPromise) {
+        if (this.state.status !== 'error') {
+          this.setState({
+            status: 'error',
+            progressPercent: 0,
+            errorMessage: `下载更新失败：${getErrorMessage(error)}。可点击“在浏览器打开 Release 页”手动下载安装包。`,
+          });
+        }
       } else if (!this.checkPromise) {
         this.setState({
           status: 'error',
@@ -160,6 +188,8 @@ export class UpdaterManager {
 
   private async doCheck(): Promise<UpdateState> {
     this.lastUpdaterError = null;
+    this.updaterMetadataReady = false;
+    this.installing = false;
     this.setState({
       status: 'checking',
       progressPercent: 0,
@@ -174,10 +204,14 @@ export class UpdaterManager {
             const version = result
               ? normalizeVersion(String(result.updateInfo?.version ?? ''))
               : '';
-            if (
-              version &&
-              isNewerVersion(version, this.state.currentVersion)
-            ) {
+            if (!version) {
+              throw (
+                this.lastUpdaterError ??
+                new Error('electron-updater 未返回有效的版本信息')
+              );
+            }
+            if (isNewerVersion(version, this.state.currentVersion)) {
+              this.updaterMetadataReady = true;
               this.setState({
                 status: 'available',
                 latestVersion: version,
@@ -190,11 +224,12 @@ export class UpdaterManager {
                 checkedAt: Date.now(),
               });
             } else {
+              this.updaterMetadataReady = false;
               this.setState({
                 status: 'not-available',
-                latestVersion: version || this.state.currentVersion,
+                latestVersion: version,
                 releaseNotes: '',
-                releaseUrl: buildReleaseUrl(version || this.state.currentVersion),
+                releaseUrl: buildReleaseUrl(version),
                 progressPercent: 0,
                 errorMessage: '',
                 checkedAt: Date.now(),
@@ -229,14 +264,17 @@ export class UpdaterManager {
   }
 
   private async checkViaGitHubApi(): Promise<UpdateState> {
+    this.updaterMetadataReady = false;
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),
       UPDATE_REQUEST_TIMEOUT_MS,
     );
     try {
-      const response = await fetch(GITHUB_LATEST_RELEASE_API, {
+      const fetcher = this.options.fetch ?? globalThis.fetch;
+      const response = await fetcher(GITHUB_LATEST_RELEASE_API, {
         method: 'GET',
+        credentials: 'omit',
         headers: {
           Accept: 'application/vnd.github+json',
           'User-Agent': `${APP_NAME}/${this.state.currentVersion}`,
@@ -306,12 +344,15 @@ export class UpdaterManager {
       return Promise.resolve(this.getState());
     }
 
+    this.installing = false;
+    this.downloading = true;
     this.setState({
       status: 'downloading',
       progressPercent: 0,
       errorMessage: '',
     });
     this.downloadPromise = this.doDownload().finally(() => {
+      this.downloading = false;
       this.downloadPromise = null;
     });
     return this.downloadPromise;
@@ -319,7 +360,22 @@ export class UpdaterManager {
 
   private async doDownload(): Promise<UpdateState> {
     try {
+      if (!this.updaterMetadataReady) {
+        const result = await autoUpdater.checkForUpdates();
+        if (this.state.status === 'error') {
+          return this.getState();
+        }
+        const version = result
+          ? normalizeVersion(String(result.updateInfo?.version ?? ''))
+          : '';
+        if (version && isNewerVersion(version, this.state.currentVersion)) {
+          this.updaterMetadataReady = true;
+        }
+      }
       await autoUpdater.downloadUpdate();
+      if (this.state.status === 'error') {
+        return this.getState();
+      }
       if (this.state.status !== 'downloaded') {
         this.setState({
           status: 'downloaded',
@@ -329,11 +385,13 @@ export class UpdaterManager {
       }
       return this.getState();
     } catch (error) {
-      this.setState({
-        status: 'error',
-        progressPercent: 0,
-        errorMessage: `下载更新失败：${getErrorMessage(error)}。可点击“在浏览器打开 Release 页”手动下载安装包。`,
-      });
+      if (this.state.status !== 'error') {
+        this.setState({
+          status: 'error',
+          progressPercent: 0,
+          errorMessage: `下载更新失败：${getErrorMessage(error)}。可点击“在浏览器打开 Release 页”手动下载安装包。`,
+        });
+      }
       return this.getState();
     }
   }
@@ -341,16 +399,33 @@ export class UpdaterManager {
   /** Quit and install a previously downloaded update. */
   install(): boolean {
     if (this.state.status !== 'downloaded') return false;
+    this.installing = true;
+    const prevErrorCount = this.installErrorCount;
     try {
       this.options.onBeforeInstall();
       autoUpdater.quitAndInstall(false, true);
+      if (this.installErrorCount !== prevErrorCount) {
+        this.installing = false;
+        return false;
+      }
       return true;
     } catch (error) {
-      this.setState({
-        status: 'error',
-        progressPercent: 0,
-        errorMessage: `安装更新失败：${getErrorMessage(error)}`,
-      });
+      this.installing = false;
+      if (this.installErrorCount === prevErrorCount) {
+        this.setState({
+          status: 'error',
+          progressPercent: 0,
+          errorMessage: `安装更新失败：${getErrorMessage(error)}`,
+        });
+        try {
+          this.options.onInstallFailed?.();
+        } catch (callbackError) {
+          console.warn(
+            '[MiguDesktop] Updater onInstallFailed callback failed:',
+            callbackError,
+          );
+        }
+      }
       return false;
     }
   }

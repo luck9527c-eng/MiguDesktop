@@ -39,8 +39,20 @@ let currentState: PlaybackState = {
   canControl: false,
   updatedAt: 0,
 };
+let receivedEvent = false;
 let loadedCoverUrl = '';
 let failedCoverUrl = '';
+let scrubbingPointerId: number | null = null;
+let scrubTargetTime: number | null = null;
+
+let lastTitle: string | null = null;
+let lastArtist: string | null = null;
+let lastPlaying: boolean | null = null;
+let lastControllable: boolean | null = null;
+let lastProgressScale: string | null = null;
+let lastProgressNow: string | null = null;
+let lastProgressText: string | null = null;
+let lastSeekable: boolean | null = null;
 
 function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -52,13 +64,23 @@ function run(action: () => Promise<void>): void {
   });
 }
 
+function isSeekable(state: PlaybackState = currentState): boolean {
+  return (
+    state.canControl === true &&
+    Number.isFinite(state.duration) &&
+    state.duration > 0
+  );
+}
+
 function renderCover(url: string): void {
   const desired = url.trim();
   if (!desired) {
-    loadedCoverUrl = '';
-    failedCoverUrl = '';
-    cover.classList.remove('has-image');
-    coverImg.removeAttribute('src');
+    if (loadedCoverUrl || failedCoverUrl || coverImg.hasAttribute('src')) {
+      loadedCoverUrl = '';
+      failedCoverUrl = '';
+      cover.classList.remove('has-image');
+      coverImg.removeAttribute('src');
+    }
     return;
   }
 
@@ -68,6 +90,8 @@ function renderCover(url: string): void {
   }
 
   if (desired !== loadedCoverUrl) {
+    failedCoverUrl = '';
+    cover.classList.remove('has-image');
     loadedCoverUrl = desired;
     coverImg.src = desired;
   }
@@ -80,7 +104,7 @@ coverImg.addEventListener('load', () => {
 });
 
 coverImg.addEventListener('error', () => {
-  if (loadedCoverUrl) {
+  if (loadedCoverUrl && coverImg.getAttribute('src') === loadedCoverUrl) {
     failedCoverUrl = loadedCoverUrl;
     loadedCoverUrl = '';
     cover.classList.remove('has-image');
@@ -88,18 +112,44 @@ coverImg.addEventListener('error', () => {
   }
 });
 
-function renderProgress(currentTime: number, duration: number): void {
-  const ratio =
-    duration > 0 && Number.isFinite(duration)
-      ? Math.min(1, Math.max(0, currentTime / duration))
-      : 0;
+function renderProgress(
+  currentTime: number,
+  duration: number,
+  seekable: boolean,
+): void {
+  const validDuration = Number.isFinite(duration) && duration > 0;
+  const safeCurrentTime = Number.isFinite(currentTime) ? currentTime : 0;
+  const ratio = validDuration
+    ? Math.min(1, Math.max(0, safeCurrentTime / duration))
+    : 0;
   const percent = Math.round(ratio * 1000) / 10;
-  progressFill.style.width = `${percent}%`;
-  progress.setAttribute('aria-valuenow', String(percent));
-  progress.title =
-    duration > 0
-      ? `${formatTime(currentTime)} / ${formatTime(duration)}`
-      : '播放进度';
+
+  const scaleValue = `scaleX(${ratio})`;
+  if (scaleValue !== lastProgressScale) {
+    lastProgressScale = scaleValue;
+    progressFill.style.transform = scaleValue;
+  }
+
+  const percentText = String(percent);
+  if (percentText !== lastProgressNow) {
+    lastProgressNow = percentText;
+    progress.setAttribute('aria-valuenow', percentText);
+  }
+
+  const valueText = validDuration
+    ? `${formatTime(safeCurrentTime)} / ${formatTime(duration)}`
+    : '播放进度';
+  if (valueText !== lastProgressText) {
+    lastProgressText = valueText;
+    progress.setAttribute('aria-valuetext', valueText);
+    progress.title = valueText;
+  }
+
+  if (seekable !== lastSeekable) {
+    lastSeekable = seekable;
+    progress.classList.toggle('is-seekable', seekable);
+    progress.setAttribute('aria-disabled', seekable ? 'false' : 'true');
+  }
 }
 
 function formatTime(seconds: number): string {
@@ -114,31 +164,66 @@ function render(state: PlaybackState): void {
   currentState = state;
 
   const hasTitle = state.title.trim().length > 0;
-  titleEl.textContent = hasTitle ? state.title : 'MiguDesktop';
-  artistEl.textContent = hasTitle
+  const nextTitle = hasTitle ? state.title : 'MiguDesktop';
+  if (nextTitle !== lastTitle) {
+    lastTitle = nextTitle;
+    titleEl.textContent = nextTitle;
+  }
+
+  const nextArtist = hasTitle
     ? state.artist.trim() || '未知歌手'
     : '等待播放';
+  if (nextArtist !== lastArtist) {
+    lastArtist = nextArtist;
+    artistEl.textContent = nextArtist;
+  }
 
   renderCover(hasTitle ? state.coverUrl : '');
-  renderProgress(state.currentTime, state.duration);
+
+  const seekable = isSeekable(state);
+  if (scrubbingPointerId !== null && !seekable) {
+    scrubbingPointerId = null;
+    scrubTargetTime = null;
+    progress.classList.remove('is-scrubbing');
+  }
+  if (scrubbingPointerId === null) {
+    renderProgress(state.currentTime, state.duration, seekable);
+  }
 
   const playing = state.isPlaying === true;
-  playBtn.dataset.playing = playing ? 'true' : 'false';
-  playIcon?.toggleAttribute('hidden', playing);
-  pauseIcon?.toggleAttribute('hidden', !playing);
-  const playLabel = playing ? '暂停' : '播放';
-  playBtn.title = playLabel;
-  playBtn.setAttribute('aria-label', playLabel);
+  if (playing !== lastPlaying) {
+    lastPlaying = playing;
+    playBtn.dataset.playing = playing ? 'true' : 'false';
+    playIcon?.toggleAttribute('hidden', playing);
+    pauseIcon?.toggleAttribute('hidden', !playing);
+    const playLabel = playing ? '暂停' : '播放';
+    playBtn.title = playLabel;
+    playBtn.setAttribute('aria-label', playLabel);
+  }
 
   const controllable = state.canControl === true;
-  playBtn.disabled = !controllable;
-  prevBtn.disabled = !controllable;
-  nextBtn.disabled = !controllable;
+  if (controllable !== lastControllable) {
+    lastControllable = controllable;
+    playBtn.disabled = !controllable;
+    prevBtn.disabled = !controllable;
+    nextBtn.disabled = !controllable;
+  }
 }
 
 playBtn.addEventListener('click', () => {
-  render({ ...currentState, isPlaying: !currentState.isPlaying });
-  run(() => api.playPause());
+  if (!currentState.canControl) return;
+  const previousPlaying = currentState.isPlaying;
+  const optimisticState: PlaybackState = {
+    ...currentState,
+    isPlaying: !previousPlaying,
+  };
+  render(optimisticState);
+  void api.playPause().catch((error: unknown) => {
+    console.warn('[MiguDesktop Mini Player] IPC action failed:', formatError(error));
+    if (currentState === optimisticState) {
+      render({ ...currentState, isPlaying: previousPlaying });
+    }
+  });
 });
 
 prevBtn.addEventListener('click', () => {
@@ -157,31 +242,80 @@ hideBtn.addEventListener('click', () => {
   run(() => api.hideToTray());
 });
 
-function seekFromClientX(clientX: number): void {
-  if (!currentState.canControl || currentState.duration <= 0) return;
+function timeFromClientX(clientX: number): number | null {
+  if (!isSeekable()) return null;
   const rect = progress.getBoundingClientRect();
-  if (rect.width <= 0) return;
+  if (rect.width <= 0) return null;
   const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-  const target = ratio * currentState.duration;
-  render({
-    ...currentState,
-    currentTime: target,
-  });
-  run(() => api.seek(target));
+  return ratio * currentState.duration;
 }
 
-progress.addEventListener('click', (event: MouseEvent) => {
-  seekFromClientX(event.clientX);
+progress.addEventListener('pointerdown', (event: PointerEvent) => {
+  if (event.button !== 0 || !isSeekable()) return;
+  const target = timeFromClientX(event.clientX);
+  if (target === null) return;
+  event.preventDefault();
+  scrubbingPointerId = event.pointerId;
+  scrubTargetTime = target;
+  progress.classList.add('is-scrubbing');
+  try {
+    progress.setPointerCapture(event.pointerId);
+  } catch {
+    // Ignore if pointer capture is unavailable.
+  }
+  renderProgress(target, currentState.duration, true);
+});
+
+progress.addEventListener('pointermove', (event: PointerEvent) => {
+  if (scrubbingPointerId !== event.pointerId) return;
+  const target = timeFromClientX(event.clientX);
+  if (target === null) return;
+  scrubTargetTime = target;
+  renderProgress(target, currentState.duration, true);
+});
+
+function finishScrub(event: PointerEvent, commit: boolean): void {
+  if (scrubbingPointerId !== event.pointerId) return;
+  const target = commit
+    ? (timeFromClientX(event.clientX) ?? scrubTargetTime)
+    : null;
+  scrubbingPointerId = null;
+  scrubTargetTime = null;
+  progress.classList.remove('is-scrubbing');
+  try {
+    if (progress.hasPointerCapture(event.pointerId)) {
+      progress.releasePointerCapture(event.pointerId);
+    }
+  } catch {
+    // Ignore pointer capture release errors.
+  }
+  if (target !== null && isSeekable()) {
+    render({ ...currentState, currentTime: target });
+    run(() => api.seek(target));
+  } else {
+    renderProgress(currentState.currentTime, currentState.duration, isSeekable());
+  }
+}
+
+progress.addEventListener('pointerup', (event: PointerEvent) => {
+  finishScrub(event, true);
+});
+
+progress.addEventListener('pointercancel', (event: PointerEvent) => {
+  finishScrub(event, false);
 });
 
 progress.addEventListener('keydown', (event: KeyboardEvent) => {
-  if (!currentState.canControl || currentState.duration <= 0) return;
+  if (!isSeekable()) return;
+  const safeCurrentTime = Number.isFinite(currentState.currentTime)
+    ? currentState.currentTime
+    : 0;
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     event.preventDefault();
     const delta = event.key === 'ArrowLeft' ? -5 : 5;
     const target = Math.min(
       currentState.duration,
-      Math.max(0, currentState.currentTime + delta),
+      Math.max(0, safeCurrentTime + delta),
     );
     render({ ...currentState, currentTime: target });
     run(() => api.seek(target));
@@ -194,19 +328,35 @@ progress.addEventListener('keydown', (event: KeyboardEvent) => {
 });
 
 window.addEventListener('keydown', (event: KeyboardEvent) => {
-  if (event.code === 'Space' && event.target === document.body && !playBtn.disabled) {
+  if (
+    event.code === 'Space' &&
+    !event.repeat &&
+    !(event.target instanceof HTMLButtonElement) &&
+    !playBtn.disabled
+  ) {
     event.preventDefault();
     playBtn.click();
   }
 });
 
-api.onPlaybackChanged((state) => {
+render(currentState);
+
+const unsubscribePlayback = api.onPlaybackChanged((state) => {
+  receivedEvent = true;
   render(state);
+});
+
+window.addEventListener('beforeunload', () => {
+  unsubscribePlayback();
 });
 
 api
   .getPlayback()
-  .then((state) => render(state))
+  .then((state) => {
+    if (!receivedEvent && state.updatedAt >= currentState.updatedAt) {
+      render(state);
+    }
+  })
   .catch((error: unknown) => {
     console.warn(
       '[MiguDesktop Mini Player] Failed to load playback state:',

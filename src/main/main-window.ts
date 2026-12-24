@@ -87,6 +87,7 @@ export interface MainWindowOptions {
   onOpenSettings: () => void;
   onCheckUpdates: () => void;
   onAttachAuthWebContents?: (webContents: WebContents) => void;
+  onMainWindowShown?: () => void;
 }
 
 export class MainWindowController {
@@ -98,6 +99,13 @@ export class MainWindowController {
   private pendingMaximize: boolean;
   private hasBeenShown = false;
   private thumbarPlaying: boolean | null = null;
+  private thumbarIcons: {
+    prev: NativeImage;
+    play: NativeImage;
+    pause: NativeImage;
+    next: NativeImage;
+  } | null = null;
+  private thumbarIconsLoaded = false;
   private lastPlayback: PlaybackState = createIdlePlaybackState();
   private clientLinkCssKey: string | null = null;
   private clientLinkCssPending = false;
@@ -491,6 +499,14 @@ export class MainWindowController {
   reload(): void {
     if (this.win.isDestroyed()) return;
     try {
+      const currentUrl = this.win.webContents.getURL();
+      const decision = classifyUrl(currentUrl, HOME_URL);
+      if (decision.kind !== 'migu-internal') {
+        void this.win.loadURL(HOME_URL).catch((error: unknown) => {
+          console.warn('[MiguDesktop] Failed to load Migu Music on reload:', error);
+        });
+        return;
+      }
       this.win.webContents.reload();
     } catch (error) {
       console.warn('[MiguDesktop] Failed to reload page:', error);
@@ -532,7 +548,7 @@ export class MainWindowController {
 
   private showContextMenu(params: ContextMenuParams): void {
     if (this.win.isDestroyed()) return;
-    const webContents = this.win.webContents;
+    const nav = this.readNavigationState();
     const template: MenuItemConstructorOptions[] = [];
 
     if (params.selectionText.trim() || params.isEditable) {
@@ -555,15 +571,15 @@ export class MainWindowController {
     template.push(
       {
         label: '后退',
-        enabled: webContents.navigationHistory.canGoBack(),
-        click: () => webContents.navigationHistory.goBack(),
+        enabled: nav.canGoBack,
+        click: () => this.goBack(),
       },
       {
         label: '前进',
-        enabled: webContents.navigationHistory.canGoForward(),
-        click: () => webContents.navigationHistory.goForward(),
+        enabled: nav.canGoForward,
+        click: () => this.goForward(),
       },
-      { label: '刷新页面', click: () => webContents.reload() },
+      { label: '刷新页面', click: () => this.reload() },
       { type: 'separator' },
       {
         label: '切换到迷你播放器',
@@ -605,9 +621,16 @@ export class MainWindowController {
     });
   }
 
+  private clearBoundsTimer(): void {
+    if (this.boundsTimer !== null) {
+      clearTimeout(this.boundsTimer);
+      this.boundsTimer = null;
+    }
+  }
+
   private scheduleBoundsSave(): void {
     if (this.win.isDestroyed() || this.win.isMinimized()) return;
-    if (this.boundsTimer !== null) clearTimeout(this.boundsTimer);
+    this.clearBoundsTimer();
     this.boundsTimer = setTimeout(() => {
       this.boundsTimer = null;
       if (this.win.isDestroyed() || this.win.isMinimized() || !this.hasBeenShown) {
@@ -618,10 +641,7 @@ export class MainWindowController {
   }
 
   private flushBounds(): void {
-    if (this.boundsTimer !== null) {
-      clearTimeout(this.boundsTimer);
-      this.boundsTimer = null;
-    }
+    this.clearBoundsTimer();
     if (this.win.isDestroyed() || this.win.isMinimized() || !this.hasBeenShown) {
       return;
     }
@@ -630,8 +650,14 @@ export class MainWindowController {
 
   private captureBounds(): WindowBounds {
     const win = this.win;
+    if (win.isDestroyed()) {
+      return { ...this.options.getSettings().bounds };
+    }
     const isMaximized = win.isMaximized();
-    const raw = isMaximized ? win.getNormalBounds() : win.getBounds();
+    const raw =
+      isMaximized || win.isMinimized()
+        ? win.getNormalBounds()
+        : win.getBounds();
     return {
       x: raw.x,
       y: raw.y,
@@ -661,6 +687,18 @@ export class MainWindowController {
     this.win.show();
     this.win.focus();
     this.hasBeenShown = true;
+    if (this.thumbarPlaying === null) {
+      this.updateThumbar(this.lastPlayback);
+    }
+    try {
+      this.options.onMainWindowShown?.();
+    } catch (error) {
+      console.warn('[MiguDesktop] onMainWindowShown callback failed:', error);
+    }
+  }
+
+  isPresentedToUser(): boolean {
+    return !this.win.isDestroyed() && (this.win.isVisible() || this.showOnReady);
   }
 
   hideToTray(): void {
@@ -684,7 +722,8 @@ export class MainWindowController {
     return !this.win.isDestroyed() && this.win.isMinimized();
   }
 
-  getWebContents(): WebContents {
+  getWebContents(): WebContents | null {
+    if (this.win.isDestroyed()) return null;
     return this.win.webContents;
   }
 
@@ -720,7 +759,11 @@ export class MainWindowController {
   }
 
   getCurrentDisplayWorkArea(): Rect {
-    const bounds = this.win.isDestroyed() ? undefined : this.win.getBounds();
+    const bounds = this.win.isDestroyed()
+      ? undefined
+      : this.win.isMinimized()
+        ? this.win.getNormalBounds()
+        : this.win.getBounds();
     const display =
       bounds && screen.getAllDisplays().length > 0
         ? screen.getDisplayMatching(bounds)
@@ -740,10 +783,15 @@ export class MainWindowController {
   applySize(width: number, height: number): WindowBounds {
     const win = this.win;
     if (win.isDestroyed()) return this.captureBounds();
+    this.clearBoundsTimer();
     this.pendingMaximize = false;
+    const current =
+      win.isMinimized() || win.isMaximized()
+        ? win.getNormalBounds()
+        : win.getBounds();
+    if (win.isMinimized()) win.restore();
     if (win.isMaximized()) win.unmaximize();
 
-    const current = win.getBounds();
     const display = screen.getDisplayMatching(current);
     const area: Rect = {
       x: display.workArea.x,
@@ -774,14 +822,17 @@ export class MainWindowController {
       Math.max(area.y, area.y + area.height - targetHeight),
     );
     win.setBounds({ x, y, width: targetWidth, height: targetHeight }, false);
-    this.flushBounds();
+    this.clearBoundsTimer();
     return this.captureBounds();
   }
 
   resetBoundsToDefault(): WindowBounds {
     const win = this.win;
+    if (win.isDestroyed()) return this.captureBounds();
+    this.clearBoundsTimer();
     this.pendingMaximize = false;
-    if (!win.isDestroyed() && win.isMaximized()) win.unmaximize();
+    if (win.isMinimized()) win.restore();
+    if (win.isMaximized()) win.unmaximize();
     const resolved = resolveWindowBounds(
       {
         x: null,
@@ -792,19 +843,45 @@ export class MainWindowController {
       },
       getBoundsDisplays(),
     );
-    if (!win.isDestroyed()) {
-      win.setBounds(
-        {
-          x: resolved.x ?? 0,
-          y: resolved.y ?? 0,
-          width: resolved.width,
-          height: resolved.height,
-        },
-        false,
-      );
-      this.flushBounds();
-    }
+    win.setBounds(
+      {
+        x: resolved.x ?? 0,
+        y: resolved.y ?? 0,
+        width: resolved.width,
+        height: resolved.height,
+      },
+      false,
+    );
+    this.clearBoundsTimer();
     return this.captureBounds();
+  }
+
+  private getThumbarIcons(): {
+    prev: NativeImage;
+    play: NativeImage;
+    pause: NativeImage;
+    next: NativeImage;
+  } | null {
+    if (this.thumbarIconsLoaded) return this.thumbarIcons;
+    this.thumbarIconsLoaded = true;
+    const prev = nativeImage.createFromPath(
+      path.join(this.options.assetsDir, 'thumbar-prev.png'),
+    );
+    const play = nativeImage.createFromPath(
+      path.join(this.options.assetsDir, 'thumbar-play.png'),
+    );
+    const pause = nativeImage.createFromPath(
+      path.join(this.options.assetsDir, 'thumbar-pause.png'),
+    );
+    const next = nativeImage.createFromPath(
+      path.join(this.options.assetsDir, 'thumbar-next.png'),
+    );
+    if (prev.isEmpty() || play.isEmpty() || pause.isEmpty() || next.isEmpty()) {
+      this.thumbarIcons = null;
+      return null;
+    }
+    this.thumbarIcons = { prev, play, pause, next };
+    return this.thumbarIcons;
   }
 
   /**
@@ -818,35 +895,24 @@ export class MainWindowController {
     const playing = state.isPlaying;
     if (this.thumbarPlaying === playing) return;
 
-    const files = [
-      'thumbar-prev.png',
-      playing ? 'thumbar-pause.png' : 'thumbar-play.png',
-      'thumbar-next.png',
-    ];
-    const icons: NativeImage[] = [];
-    for (const file of files) {
-      const icon = nativeImage.createFromPath(
-        path.join(this.options.assetsDir, file),
-      );
-      if (icon.isEmpty()) return;
-      icons.push(icon);
-    }
+    const icons = this.getThumbarIcons();
+    if (!icons) return;
 
     try {
       const applied = this.win.setThumbarButtons([
         {
           tooltip: '上一首',
-          icon: icons[0]!,
+          icon: icons.prev,
           click: () => this.sendPlayerCommand({ action: 'previousTrack' }),
         },
         {
           tooltip: playing ? '暂停' : '播放',
-          icon: icons[1]!,
+          icon: playing ? icons.pause : icons.play,
           click: () => this.sendPlayerCommand({ action: 'playPause' }),
         },
         {
           tooltip: '下一首',
-          icon: icons[2]!,
+          icon: icons.next,
           click: () => this.sendPlayerCommand({ action: 'nextTrack' }),
         },
       ]);

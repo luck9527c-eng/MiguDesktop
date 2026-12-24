@@ -13,7 +13,10 @@ export interface StartupAppLike {
   getLoginItemSettings(options?: {
     path?: string;
     args?: string[];
-  }): { openAtLogin: boolean };
+  }): {
+    openAtLogin: boolean;
+    executableWillLaunchAtLogin?: boolean;
+  };
 }
 
 /**
@@ -57,7 +60,9 @@ export class StartupManager {
           path: this.execPath,
           args: ['--hidden'],
         });
-        effective = actual.openAtLogin === enabled;
+        effective = enabled
+          ? actual.openAtLogin && actual.executableWillLaunchAtLogin !== false
+          : !actual.openAtLogin;
       } catch {
         // Some Windows configurations cannot read back the entry; trust set.
         effective = true;

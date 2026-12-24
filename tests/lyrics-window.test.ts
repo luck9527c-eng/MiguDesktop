@@ -76,9 +76,9 @@ const mocks = vi.hoisted(() => {
       this.visible = true;
     });
 
-    hide(): void {
+    hide = vi.fn(() => {
       this.visible = false;
-    }
+    });
 
     destroy(): void {
       if (this.destroyed) return;
@@ -139,6 +139,8 @@ const mocks = vi.hoisted(() => {
     ensureAboveTaskbar = vi.fn(() => true);
     ensureAttached = vi.fn(() => true);
     ensureRenderWidgetVisible = vi.fn(() => true);
+    invalidateOwnMonitorRect = vi.fn();
+    refreshTaskbarTheme = vi.fn((): 'light' | 'dark' | null => null);
     getTrayNotifyRect = vi.fn(
       (): { x: number; y: number; width: number; height: number } | null =>
         null,
@@ -163,14 +165,29 @@ const mocks = vi.hoisted(() => {
           ...rect,
         }),
       ),
+      getPrimaryDisplay: vi.fn(() => ({ scaleFactor: 1 })),
+      getDisplayMatching: vi.fn(() => ({ scaleFactor: 2 })),
       on: vi.fn(),
       removeListener: vi.fn(),
+    },
+    nativeTheme: {
+      listeners: new Set<() => void>(),
+      on: vi.fn((event: string, listener: () => void) => {
+        if (event === 'updated') mocks.nativeTheme.listeners.add(listener);
+      }),
+      removeListener: vi.fn((event: string, listener: () => void) => {
+        if (event === 'updated') mocks.nativeTheme.listeners.delete(listener);
+      }),
+      emitUpdated() {
+        for (const listener of [...mocks.nativeTheme.listeners]) listener();
+      },
     },
   };
 });
 
 vi.mock('electron', () => ({
   BrowserWindow: mocks.FakeBrowserWindow,
+  nativeTheme: mocks.nativeTheme,
   screen: mocks.screen,
 }));
 vi.mock('../src/main/display', () => ({
@@ -241,6 +258,14 @@ describe('LyricsWindowController position timer and drag caches', () => {
     mocks.screen.getCursorScreenPoint.mockReset();
     mocks.screen.getCursorScreenPoint.mockReturnValue({ x: 100, y: 100 });
     mocks.screen.screenToDipRect.mockClear();
+    mocks.screen.getPrimaryDisplay.mockReset();
+    mocks.screen.getPrimaryDisplay.mockReturnValue({ scaleFactor: 1 });
+    mocks.screen.getDisplayMatching.mockClear();
+    mocks.screen.on.mockClear();
+    mocks.screen.removeListener.mockClear();
+    mocks.nativeTheme.listeners.clear();
+    mocks.nativeTheme.on.mockClear();
+    mocks.nativeTheme.removeListener.mockClear();
   });
 
   afterEach(() => {
@@ -348,6 +373,14 @@ describe('LyricsWindowController Part A/B taskbar and idle lifecycle', () => {
         rect: { x: number; y: number; width: number; height: number },
       ) => ({ ...rect }),
     );
+    mocks.screen.getPrimaryDisplay.mockReset();
+    mocks.screen.getPrimaryDisplay.mockReturnValue({ scaleFactor: 1 });
+    mocks.screen.getDisplayMatching.mockClear();
+    mocks.screen.on.mockClear();
+    mocks.screen.removeListener.mockClear();
+    mocks.nativeTheme.listeners.clear();
+    mocks.nativeTheme.on.mockClear();
+    mocks.nativeTheme.removeListener.mockClear();
   });
 
   afterEach(() => {
@@ -552,5 +585,118 @@ describe('LyricsWindowController Part A/B taskbar and idle lifecycle', () => {
     const win = mocks.FakeBrowserWindow.instances.at(-1)!;
     expect(win.hookWindowMessage).not.toHaveBeenCalled();
     ctx.controller.hide();
+  });
+
+  it('cancels active drag on setLocked(true) and skips position save on 0px clicks', () => {
+    vi.useFakeTimers();
+    const ctx = setup({ surface: 'taskbar' });
+    ctx.controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win.emit('ready-to-show');
+
+    // 0px non-drag click does not persist taskbarOffsetX.
+    ctx.controller.startDrag();
+    ctx.controller.endDrag();
+    expect(ctx.saveTaskbarOffsetX).not.toHaveBeenCalled();
+
+    // Locking mid-drag clears drag state and saves only when actually moved.
+    ctx.controller.startDrag();
+    mocks.screen.getCursorScreenPoint.mockReturnValue({ x: 350, y: 100 });
+    ctx.controller.moveDrag();
+    ctx.state.locked = true;
+    ctx.controller.setLocked(true);
+    expect(ctx.saveTaskbarOffsetX).toHaveBeenCalledTimes(1);
+    const boundsAfterLock = win.boundsCalls.length;
+    mocks.screen.getCursorScreenPoint.mockReturnValue({ x: 500, y: 100 });
+    ctx.controller.moveDrag();
+    expect(win.boundsCalls.length).toBe(boundsAfterLock);
+    ctx.controller.hide();
+  });
+
+  it('preserves taskbarOffsetX = null when saveCurrentPosition matches auto-aligned default', () => {
+    vi.useFakeTimers();
+    const ctx = setup({ surface: 'taskbar', taskbarAlign: 'left' });
+    ctx.controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win.emit('ready-to-show');
+    vi.advanceTimersByTime(100);
+
+    // Move event at the exact auto-aligned position must not overwrite null.
+    win.emit('move');
+    vi.advanceTimersByTime(300);
+    expect(ctx.saveTaskbarOffsetX).not.toHaveBeenCalled();
+    ctx.controller.hide();
+  });
+
+  it('uses primary display scaleFactor instead of getDisplayMatching when screenToDipRect throws', () => {
+    if (process.platform !== 'win32') return;
+    const ctx = setup({ surface: 'taskbar', taskbarAlign: 'right' });
+    const integration = mocks.FakeTaskbarIntegration.instances.at(-1)!;
+    integration.getTrayNotifyRect.mockReturnValue({
+      x: 2550,
+      y: 1560,
+      width: 150,
+      height: 60,
+    });
+    mocks.screen.screenToDipRect.mockImplementation(() => {
+      throw new Error('screenToDipRect unavailable');
+    });
+    mocks.screen.getPrimaryDisplay.mockReturnValue({ scaleFactor: 1.5 });
+    ctx.controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    // 2550 / 1.5 = 1700 DIP; 1700 - 12 margin - 300 width = 1388.
+    expect(win.options.x).toBe(1388);
+    expect(mocks.screen.getPrimaryDisplay).toHaveBeenCalled();
+    expect(mocks.screen.getDisplayMatching).not.toHaveBeenCalled();
+    ctx.controller.hide();
+  });
+
+  it('hides the window before stopping taskbar keepalive to avoid fullscreen yield flashes', () => {
+    const ctx = setup({ surface: 'taskbar' });
+    ctx.controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win.emit('ready-to-show');
+    const integration = mocks.FakeTaskbarIntegration.instances.at(-1)!;
+    win.hide.mockClear();
+    integration.stop.mockClear();
+
+    ctx.controller.hide();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(integration.stop).toHaveBeenCalledTimes(1);
+    expect(win.hide.mock.invocationCallOrder[0]).toBeLessThan(
+      integration.stop.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it('detaches screen and nativeTheme listeners on recreateWindow(false) and disposeTaskbarIntegration', () => {
+    const ctx = setup({ surface: 'floating' });
+    ctx.controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win.emit('ready-to-show');
+    expect(mocks.screen.on).toHaveBeenCalledTimes(3);
+    expect(mocks.nativeTheme.on).toHaveBeenCalledTimes(1);
+
+    // Hide then switch surface -> syncLayout calls recreateWindow(false) and
+    // must detach display + theme listeners.
+    ctx.controller.hide();
+    ctx.state.surface = 'taskbar';
+    ctx.controller.syncLayout();
+    expect(mocks.screen.removeListener).toHaveBeenCalledTimes(3);
+    expect(mocks.nativeTheme.removeListener).toHaveBeenCalledTimes(1);
+
+    // Showing again re-attaches, and nativeTheme 'updated' refreshes taskbar theme.
+    ctx.controller.show();
+    const win2 = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win2.emit('ready-to-show');
+    const integration = mocks.FakeTaskbarIntegration.instances.at(-1)!;
+    integration.refreshTaskbarTheme.mockReturnValue('dark');
+    mocks.nativeTheme.emitUpdated();
+    expect(integration.refreshTaskbarTheme).toHaveBeenCalledTimes(1);
+
+    mocks.screen.removeListener.mockClear();
+    mocks.nativeTheme.removeListener.mockClear();
+    ctx.controller.disposeTaskbarIntegration();
+    expect(mocks.screen.removeListener).toHaveBeenCalledTimes(3);
+    expect(mocks.nativeTheme.removeListener).toHaveBeenCalledTimes(1);
   });
 });

@@ -14,6 +14,7 @@ function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
 const api: MiniPlayerApi = {
   getPlayback: () => invoke<PlaybackState>(IPC.MiniGetPlayback),
   onPlaybackChanged: (listener) => {
+    if (typeof listener !== 'function') return () => {};
     const wrapped = (_event: IpcRendererEvent, state: PlaybackState): void => {
       listener(state);
     };

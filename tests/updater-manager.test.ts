@@ -22,19 +22,27 @@ vi.mock('electron-updater', () => ({ autoUpdater: mocks.autoUpdater }));
 
 import { UpdaterManager } from '../src/main/updater-manager';
 
-function createManager(): {
+function createManager(
+  overrides: Partial<ConstructorParameters<typeof UpdaterManager>[0]> = {},
+): {
   manager: UpdaterManager;
   onStateChanged: ReturnType<typeof vi.fn>;
+  onBeforeInstall: ReturnType<typeof vi.fn>;
+  onInstallFailed: ReturnType<typeof vi.fn>;
 } {
   const onStateChanged = vi.fn();
+  const onBeforeInstall = vi.fn();
+  const onInstallFailed = vi.fn();
   const manager = new UpdaterManager({
     currentVersion: '1.0.0',
     isPackaged: true,
     onStateChanged,
     openExternal: vi.fn(async () => undefined),
-    onBeforeInstall: vi.fn(),
+    onBeforeInstall,
+    onInstallFailed,
+    ...overrides,
   });
-  return { manager, onStateChanged };
+  return { manager, onStateChanged, onBeforeInstall, onInstallFailed };
 }
 
 describe('UpdaterManager', () => {
@@ -101,5 +109,133 @@ describe('UpdaterManager', () => {
     const state = await manager.check();
     expect(mocks.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
     expect(state.status).toBe('not-available');
+  });
+
+  it('uses custom fetch option and falls back to GitHub API when autoUpdater returns null or unparsable version', async () => {
+    const customFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tag_name: 'v1.2.0',
+        body: 'GitHub release notes',
+        html_url: 'https://github.com/luck9527c-eng/MiguDesktop/releases/tag/v1.2.0',
+      }),
+    })) as unknown as (url: string, init?: RequestInit) => Promise<Response>;
+
+    mocks.autoUpdater.checkForUpdates.mockResolvedValueOnce(null);
+    const { manager } = createManager({ fetch: customFetch });
+    const state1 = await manager.check();
+    expect(customFetch).toHaveBeenCalledTimes(1);
+    expect(state1.status).toBe('available');
+    expect(state1.latestVersion).toBe('1.2.0');
+
+    mocks.autoUpdater.checkForUpdates.mockResolvedValueOnce({
+      updateInfo: { version: 'not-a-semver', releaseNotes: '' },
+    });
+    const state2 = await manager.check();
+    expect(customFetch).toHaveBeenCalledTimes(2);
+    expect(state2.status).toBe('available');
+    expect(state2.latestVersion).toBe('1.2.0');
+  });
+
+  it('populates autoUpdater metadata before downloadUpdate when update came from GitHub API fallback', async () => {
+    const customFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tag_name: 'v1.3.0',
+        body: 'Notes',
+        html_url: 'https://github.com/luck9527c-eng/MiguDesktop/releases/tag/v1.3.0',
+      }),
+    })) as unknown as (url: string, init?: RequestInit) => Promise<Response>;
+
+    const callOrder: string[] = [];
+    mocks.autoUpdater.checkForUpdates
+      .mockRejectedValueOnce(new Error('network blip'))
+      .mockImplementationOnce(async () => {
+        callOrder.push('checkForUpdates');
+        return { updateInfo: { version: '1.3.0', releaseNotes: 'Notes' } };
+      });
+    mocks.autoUpdater.downloadUpdate.mockImplementationOnce(async () => {
+      callOrder.push('downloadUpdate');
+    });
+
+    const { manager } = createManager({ fetch: customFetch });
+    const checkState = await manager.check();
+    expect(checkState.status).toBe('available');
+
+    const downloadState = await manager.download();
+    expect(callOrder).toEqual(['checkForUpdates', 'downloadUpdate']);
+    expect(downloadState.status).toBe('downloaded');
+  });
+
+  it('deduplicates error state emissions during an active download', async () => {
+    const { manager, onStateChanged } = createManager();
+    mocks.handlers.get('update-available')?.({
+      version: '1.1.0',
+      releaseNotes: '',
+    });
+    onStateChanged.mockClear();
+
+    mocks.autoUpdater.downloadUpdate.mockImplementationOnce(async () => {
+      const err = new Error('connection reset');
+      mocks.handlers.get('error')?.(err);
+      throw err;
+    });
+
+    const state = await manager.download();
+    expect(state.status).toBe('error');
+    const errorStates = onStateChanged.mock.calls
+      .map((call) => call[0])
+      .filter((s) => s.status === 'error');
+    expect(errorStates).toHaveLength(1);
+    expect(errorStates[0].errorMessage).toContain('connection reset');
+  });
+
+  it('calls onInstallFailed and returns false when quitAndInstall throws or emits error', async () => {
+    const { manager, onBeforeInstall, onInstallFailed } = createManager();
+    mocks.handlers.get('update-available')?.({
+      version: '1.1.0',
+      releaseNotes: '',
+    });
+    mocks.autoUpdater.downloadUpdate.mockResolvedValueOnce(undefined);
+    await manager.download();
+    expect(manager.getState().status).toBe('downloaded');
+
+    mocks.autoUpdater.quitAndInstall.mockImplementationOnce(() => {
+      throw new Error('installer locked');
+    });
+    expect(manager.install()).toBe(false);
+    expect(onBeforeInstall).toHaveBeenCalledTimes(1);
+    expect(onInstallFailed).toHaveBeenCalledTimes(1);
+    expect(manager.getState().status).toBe('error');
+    expect(manager.getState().errorMessage).toContain('安装更新失败');
+
+    // Re-enter downloaded state and test synchronous 'error' event without throw
+    mocks.handlers.get('update-downloaded')?.();
+    expect(manager.getState().status).toBe('downloaded');
+    mocks.autoUpdater.quitAndInstall.mockImplementationOnce(() => {
+      mocks.handlers.get('error')?.(new Error('spawn failed'));
+    });
+    expect(manager.install()).toBe(false);
+    expect(onInstallFailed).toHaveBeenCalledTimes(2);
+    expect(manager.getState().status).toBe('error');
+    expect(manager.getState().errorMessage).toContain('安装更新失败：spawn failed');
+  });
+
+  it('invokes onInstallFailed when autoUpdater emits error asynchronously after install()', async () => {
+    const { manager, onInstallFailed } = createManager();
+    mocks.handlers.get('update-downloaded')?.();
+    mocks.autoUpdater.quitAndInstall.mockImplementationOnce(() => undefined);
+
+    expect(manager.install()).toBe(true);
+    expect(onInstallFailed).not.toHaveBeenCalled();
+
+    mocks.handlers.get('error')?.(new Error('async installer failure'));
+    expect(onInstallFailed).toHaveBeenCalledTimes(1);
+    expect(manager.getState().status).toBe('error');
+    expect(manager.getState().errorMessage).toContain(
+      '安装更新失败：async installer failure',
+    );
   });
 });

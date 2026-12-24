@@ -10,6 +10,7 @@ import {
   SWP_NOACTIVATE,
   SWP_NOMOVE,
   SWP_NOSIZE,
+  WINEVENT_SKIPOWNPROCESS,
   Win32TaskbarIntegration,
   WS_EX_APPWINDOW,
   WS_EX_NOACTIVATE,
@@ -85,10 +86,13 @@ class FakeWin32Native implements Win32TaskbarNative {
   hookCreated = 0;
   objectHookCreated = 0;
   objectHookDisposed = 0;
+  objectHookPids: Array<number | undefined> = [];
+  windowPids = new Map<bigint, number>();
 
   constructor() {
     this.classNames.set(0x20n, 'Shell_TrayWnd');
     this.classNames.set(0x25n, 'TrayNotifyWnd');
+    this.windowPids.set(0x20n, 4242);
   }
 
   findShellTrayWindow(): bigint | null {
@@ -177,8 +181,10 @@ class FakeWin32Native implements Win32TaskbarNative {
 
   createObjectShowHook(
     callback: (event: number, hwnd: bigint | null) => void,
+    pid?: number,
   ): NativeWinEventHook | null {
     this.objectHookCreated += 1;
+    this.objectHookPids.push(pid);
     this.objectShowCallback = callback;
     return {
       dispose: () => {
@@ -186,6 +192,10 @@ class FakeWin32Native implements Win32TaskbarNative {
         this.objectShowCallback = null;
       },
     };
+  }
+
+  getWindowProcessId(hwnd: bigint): number | null {
+    return this.windowPids.get(hwnd) ?? null;
   }
 
   emitEvent(event: number, hwnd: bigint | null = null): void {
@@ -298,6 +308,45 @@ describe('Win32 taskbar pure helpers', () => {
         monitorRect,
       }),
     ).toBe(false);
+    // Shifted off the left/top edge: width/height >= monitor size, but right/bottom
+    // edge does not actually cover the monitor.
+    expect(
+      isFullscreenForegroundWindow({
+        hwnd: 0x55n,
+        ownHwnd: 0x10n,
+        className: 'Chrome_WidgetWin_1',
+        visible: true,
+        windowRect: { x: -500, y: 0, width: 1920, height: 1080 },
+        monitorRect,
+      }),
+    ).toBe(false);
+    expect(
+      isFullscreenForegroundWindow({
+        hwnd: 0x55n,
+        ownHwnd: 0x10n,
+        className: 'Chrome_WidgetWin_1',
+        visible: true,
+        windowRect: { x: 0, y: -300, width: 1920, height: 1080 },
+        monitorRect,
+      }),
+    ).toBe(false);
+    // Full coverage on a negative-origin secondary monitor still matches.
+    const leftMonitor: PhysicalRect = {
+      x: -1920,
+      y: 0,
+      width: 1920,
+      height: 1080,
+    };
+    expect(
+      isFullscreenForegroundWindow({
+        hwnd: 0x55n,
+        ownHwnd: 0x10n,
+        className: 'Chrome_WidgetWin_1',
+        visible: true,
+        windowRect: { x: -1920, y: 0, width: 1920, height: 1080 },
+        monitorRect: leftMonitor,
+      }),
+    ).toBe(true);
   });
 
   it('only yields for fullscreen windows on the same monitor as the lyrics window', () => {
@@ -367,6 +416,7 @@ describe('Win32TaskbarIntegration (owner + precise Z-order)', () => {
     expect(integration.start()).toBe(true);
     expect(native.hookCreated).toBe(1);
     expect(native.objectHookCreated).toBe(1);
+    expect(native.objectHookPids).toEqual([4242]);
     expect(native.owner).toBe(0x20n);
     expect(native.ownerSetCalls).toEqual([{ hwnd: 0x10n, owner: 0x20n }]);
     expect(native.stylesCalls).toEqual([0x10n]);
@@ -397,12 +447,16 @@ describe('Win32TaskbarIntegration (owner + precise Z-order)', () => {
     native.trayVisible.set(newTray, true);
     native.trayHwnd = newTray;
     native.classNames.set(newTray, 'Shell_TrayWnd');
+    native.windowPids.set(newTray, 9999);
     native.owner = null;
     native.windowsAboveHwnd = [newTray];
     const findBefore = native.findShellTrayCalls;
 
     expect(integration.ensureAttached()).toBe(true);
     expect(native.findShellTrayCalls).toBeGreaterThan(findBefore);
+    expect(native.objectHookCreated).toBe(2);
+    expect(native.objectHookDisposed).toBe(1);
+    expect(native.objectHookPids).toEqual([4242, 9999]);
     expect(native.owner).toBe(newTray);
     expect(native.ownerSetCalls.at(-1)).toEqual({
       hwnd: 0x10n,
@@ -417,7 +471,7 @@ describe('Win32TaskbarIntegration (owner + precise Z-order)', () => {
     integration.dispose();
   });
 
-  it('delegates render-widget repair and calls it from ensureAboveTaskbar', () => {
+  it('skips render-widget repair on routine ticks and runs it on shell recovery', () => {
     const native = new FakeWin32Native();
     native.owner = 0x20n;
     native.renderWidgetResult = true;
@@ -433,8 +487,18 @@ describe('Win32TaskbarIntegration (owner + precise Z-order)', () => {
     expect(integration.ensureRenderWidgetVisible()).toBe(true);
     expect(native.renderWidgetCalls).toEqual([0x10n]);
 
+    // Routine check when owner is already valid skips render-widget repair.
     native.renderWidgetCalls.length = 0;
-    expect(integration.ensureAboveTaskbar()).toBe(false);
+    expect(integration.ensureAboveTaskbar(false)).toBe(false);
+    expect(native.renderWidgetCalls).toHaveLength(0);
+
+    // Shell capture recovery and owner repair re-run render-widget repair.
+    native.emitEvent(0x0008, 0x20n);
+    expect(native.renderWidgetCalls).toEqual([0x10n]);
+
+    native.renderWidgetCalls.length = 0;
+    native.owner = null;
+    expect(integration.ensureAboveTaskbar(false)).toBe(false);
     expect(native.renderWidgetCalls).toEqual([0x10n]);
     integration.dispose();
   });
@@ -530,7 +594,7 @@ describe('Win32TaskbarIntegration (owner + precise Z-order)', () => {
     ).toBe(false);
   });
 
-  it('exposes TrayNotifyWnd rect and pushes taskbar theme changes once per change', () => {
+  it('exposes TrayNotifyWnd rect, avoids hot-path theme polling, and refreshes on demand or slow fallback', () => {
     vi.useFakeTimers();
     try {
       const native = new FakeWin32Native();
@@ -541,24 +605,82 @@ describe('Win32TaskbarIntegration (owner + precise Z-order)', () => {
         getHwnd: () => 0x10n,
         isEnabled: () => true,
         onTaskbarThemeChanged,
-        keepaliveIntervalMs: 500,
+        keepaliveIntervalMs: 1500,
       });
       expect(integration.start()).toBe(true);
       expect(integration.getTrayNotifyRect()).toEqual(native.trayNotifyRect);
       expect(native.findTrayNotifyCalls).toBe(1);
+      expect(native.themeReads).toBe(1);
       expect(onTaskbarThemeChanged).toHaveBeenCalledTimes(1);
       expect(onTaskbarThemeChanged).toHaveBeenLastCalledWith('light');
 
-      vi.advanceTimersByTime(1000);
+      // Routine steady-state ticks do not hit the registry every tick.
+      native.theme = 'dark';
+      vi.advanceTimersByTime(4500);
+      expect(native.themeReads).toBe(1);
       expect(onTaskbarThemeChanged).toHaveBeenCalledTimes(1);
 
-      native.theme = 'dark';
-      vi.advanceTimersByTime(500);
+      // Explicit refresh (driven by nativeTheme 'updated') pushes immediately.
+      expect(integration.refreshTaskbarTheme()).toBe('dark');
+      expect(native.themeReads).toBe(2);
       expect(onTaskbarThemeChanged).toHaveBeenCalledTimes(2);
       expect(onTaskbarThemeChanged).toHaveBeenLastCalledWith('dark');
 
+      // Slow 15s fallback picks up registry changes even without nativeTheme.
+      native.theme = 'light';
+      vi.advanceTimersByTime(15_000);
+      expect(native.themeReads).toBe(3);
+      expect(onTaskbarThemeChanged).toHaveBeenCalledTimes(3);
+      expect(onTaskbarThemeChanged).toHaveBeenLastCalledWith('light');
+
       native.trayNotifyHwnd = null;
       expect(integration.getTrayNotifyRect()).toBeNull();
+      integration.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips steady-state GW_HWNDPREV walks, caches ownMonitorRect, and avoids duplicate capture work', () => {
+    vi.useFakeTimers();
+    try {
+      const native = new FakeWin32Native();
+      native.owner = 0x20n;
+      native.ownMonitorRect = { ...monitorRect };
+      native.foreground = 0x60n;
+      native.foregroundClass = 'Chrome_WidgetWin_1';
+      native.foregroundRect = { x: 100, y: 100, width: 900, height: 600 };
+      native.foregroundMonitorRect = { ...monitorRect };
+      const integration = new Win32TaskbarIntegration({
+        native,
+        getHwnd: () => 0x10n,
+        isEnabled: () => true,
+        keepaliveIntervalMs: 1500,
+      });
+      expect(integration.start()).toBe(true);
+      const aboveCallsAfterStart = native.getWindowAboveCalls;
+      const monitorCallsAfterStart = native.getMonitorRectCalls;
+
+      // Steady-state ticks with unchanged foreground do not walk GW_HWNDPREV
+      // and reuse cached ownMonitorRect (only foreground monitor is queried).
+      vi.advanceTimersByTime(3000);
+      expect(native.getWindowAboveCalls).toBe(aboveCallsAfterStart);
+      expect(native.getMonitorRectCalls).toBe(monitorCallsAfterStart + 2);
+
+      // Invalidating ownMonitorRect causes a fresh lookup on next evaluation.
+      integration.invalidateOwnMonitorRect();
+      vi.advanceTimersByTime(1500);
+      expect(native.getMonitorRectCalls).toBe(monitorCallsAfterStart + 4);
+
+      // Repeated CAPTURESTART on the same foreground window skips evaluateFullscreen
+      // and queries getClassName for foreground at most once.
+      const rectCallsBeforeCapture = native.getWindowRectCalls;
+      const classCallsBeforeCapture = native.getClassNameCalls;
+      native.emitEvent(0x0008, 0x60n);
+      expect(native.getWindowRectCalls).toBe(rectCallsBeforeCapture);
+      expect(native.getClassNameCalls - classCallsBeforeCapture).toBeLessThanOrEqual(
+        2,
+      );
       integration.dispose();
     } finally {
       vi.useRealTimers();
@@ -786,12 +908,17 @@ function createFakeKoffiForNative(options: FakeKoffiOptions = {}): {
   const buildLib = (
     overrides: Record<string, (...args: unknown[]) => unknown>,
   ) => ({
-    func(definition: string): (...args: unknown[]) => unknown {
+    func(
+      definitionOrConvention: string,
+      maybeName?: string,
+    ): (...args: unknown[]) => unknown {
+      const lookup =
+        typeof maybeName === 'string' ? maybeName : definitionOrConvention;
       for (const [fragment, handler] of Object.entries(overrides)) {
-        if (definition.includes(fragment)) return handler;
+        if (lookup.includes(fragment)) return handler;
       }
-      if (definition.includes('SetWinEventHook')) return () => 0x1234n;
-      if (definition.includes('UnhookWinEvent')) return () => true;
+      if (lookup.includes('SetWinEventHook')) return () => 0x1234n;
+      if (lookup.includes('UnhookWinEvent')) return () => true;
       return () => null;
     },
   });
@@ -806,6 +933,8 @@ function createFakeKoffiForNative(options: FakeKoffiOptions = {}): {
       struct: () => ({}),
       proto: () => ({}),
       pointer: () => ({}),
+      out: (type: unknown) => type,
+      inout: (type: unknown) => type,
       register: (callback: (...args: unknown[]) => void) => {
         options.register?.(callback);
         return 0x5678n;
@@ -1064,11 +1193,13 @@ describe('createKoffiWin32Native Win32 bindings', () => {
     const native = createKoffiWin32Native(fake.module);
     expect(native).not.toBeNull();
     const listener = vi.fn();
-    expect(native!.createObjectShowHook(listener)).not.toBeNull();
+    expect(native!.createObjectShowHook(listener, 7777)).not.toBeNull();
     expect(hookCalls[0]?.slice(0, 2)).toEqual([
       EVENT_OBJECT_SHOW,
       EVENT_OBJECT_HIDE,
     ]);
+    expect(hookCalls[0]?.[4]).toBe(7777);
+    expect(hookCalls[0]?.[6]).toBe(WINEVENT_SKIPOWNPROCESS);
     expect(registered).not.toBeNull();
     registered!(0x999n, EVENT_OBJECT_SHOW, 0x88n, 1, 0, 0, 0);
     registered!(0x999n, EVENT_OBJECT_SHOW, 0x88n, 0, 1, 0, 0);
@@ -1133,18 +1264,25 @@ describe('createKoffiWin32Native Win32 bindings', () => {
     expect(showCalls).toHaveLength(1);
   });
 
-  it('initializes real koffi Win32 bindings cleanly on Windows', () => {
+  it('initializes real koffi Win32 bindings repeatedly without duplicate struct crashes', () => {
     if (process.platform !== 'win32') return;
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      const native = createKoffiWin32Native();
-      expect(native).not.toBeNull();
+      const native1 = createKoffiWin32Native();
+      const native2 = createKoffiWin32Native();
+      expect(native1).not.toBeNull();
+      expect(native2).not.toBeNull();
       expect(warn).not.toHaveBeenCalled();
-      const theme = native!.getTaskbarTheme();
+      const theme = native2!.getTaskbarTheme();
       expect(theme === 'light' || theme === 'dark' || theme === null).toBe(true);
-      const tray = native!.findShellTrayWindow();
+      const tray = native2!.findShellTrayWindow();
       if (tray) {
-        expect(native!.getClassName(tray).toLowerCase()).toBe('shell_traywnd');
+        expect(native2!.getClassName(tray).toLowerCase()).toBe('shell_traywnd');
+        expect(native2!.getWindowProcessId?.(tray)).toBeGreaterThan(0);
+        const rect = native2!.getWindowRect(tray);
+        expect(rect).not.toBeNull();
+        const monitor = native2!.getMonitorRect(tray);
+        expect(monitor).not.toBeNull();
       }
     } finally {
       warn.mockRestore();

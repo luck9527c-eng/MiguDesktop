@@ -42,6 +42,19 @@ describe('BoundedCache', () => {
     expect(cache.size).toBe(0);
     expect(() => new BoundedCache<string, number>(0)).toThrow(RangeError);
     expect(() => new BoundedCache<string, number>(-1)).toThrow(RangeError);
+    expect(() => new BoundedCache<string, number>(0.5)).toThrow(RangeError);
+    expect(() => new BoundedCache<string, number>(0.99)).toThrow(RangeError);
+    expect(() => new BoundedCache<string, number>(Number.NaN)).toThrow(RangeError);
+    expect(() => new BoundedCache<string, number>(Number.POSITIVE_INFINITY)).toThrow(
+      RangeError,
+    );
+
+    const floored = new BoundedCache<string, number>(1.9);
+    floored.set('x', 1);
+    floored.set('y', 2);
+    expect(floored.size).toBe(1);
+    expect(floored.has('x')).toBe(false);
+    expect(floored.get('y')).toBe(2);
   });
 });
 

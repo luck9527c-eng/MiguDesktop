@@ -52,6 +52,7 @@ export interface AdvanceSyncLyricScrollInput {
 }
 
 function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
   return Math.min(1, Math.max(0, value));
 }
 
@@ -72,7 +73,14 @@ export function computeOverflowPx(
   textWidth: number,
   viewportWidth: number,
 ): number {
-  if (!Number.isFinite(textWidth) || !Number.isFinite(viewportWidth)) return 0;
+  if (
+    !Number.isFinite(textWidth) ||
+    !Number.isFinite(viewportWidth) ||
+    textWidth <= 0 ||
+    viewportWidth <= 0
+  ) {
+    return 0;
+  }
   const overflow = Math.ceil(textWidth - viewportWidth);
   return overflow > 0 ? overflow : 0;
 }

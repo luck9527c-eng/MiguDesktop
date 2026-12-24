@@ -12,6 +12,7 @@ export interface DragControllerOptions {
   card: HTMLElement;
   api: Pick<LyricsApi, 'startDrag' | 'dragMove' | 'endDrag'>;
   isLocked: () => boolean;
+  onDragStarted?: () => void;
   onDragFinished?: (event?: PointerEvent) => void;
   requestAnimationFrame?: (callback: FrameRequestCallback) => number;
   cancelAnimationFrame?: (handle: number) => void;
@@ -20,6 +21,7 @@ export interface DragControllerOptions {
 
 export interface DragController {
   isDragging(): boolean;
+  hasMoved(): boolean;
   finishDrag(event?: PointerEvent): void;
   dispose(): void;
 }
@@ -29,6 +31,9 @@ export function createDragController(
 ): DragController {
   const { card, api } = options;
   let activePointerId: number | null = null;
+  let hasMoved = false;
+  let startClientX = 0;
+  let startClientY = 0;
   let pendingMoveRaf: number | null = null;
   let disposed = false;
 
@@ -60,6 +65,7 @@ export function createDragController(
     if (event && event.pointerId !== activePointerId) return;
     const pointerId = activePointerId;
     activePointerId = null;
+    hasMoved = false;
     cancelPendingMove();
     card.classList.remove('is-dragging');
     try {
@@ -85,6 +91,9 @@ export function createDragController(
       return;
     }
     activePointerId = event.pointerId;
+    hasMoved = false;
+    startClientX = event.clientX;
+    startClientY = event.clientY;
     card.classList.add('is-dragging');
     try {
       card.setPointerCapture(event.pointerId);
@@ -92,6 +101,7 @@ export function createDragController(
       // Ignore pointer capture failures if pointer already ended.
     }
     api.startDrag();
+    options.onDragStarted?.();
   };
 
   const handlePointerMove = (event: PointerEvent): void => {
@@ -101,6 +111,23 @@ export function createDragController(
       event.pointerId !== activePointerId
     ) {
       return;
+    }
+    if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
+      finishDrag(event);
+      return;
+    }
+    if (!hasMoved) {
+      if (
+        Number.isFinite(event.clientX) &&
+        Number.isFinite(event.clientY) &&
+        Number.isFinite(startClientX) &&
+        Number.isFinite(startClientY) &&
+        event.clientX === startClientX &&
+        event.clientY === startClientY
+      ) {
+        return;
+      }
+      hasMoved = true;
     }
     scheduleMove();
   };
@@ -132,6 +159,7 @@ export function createDragController(
 
   return {
     isDragging: () => activePointerId !== null,
+    hasMoved: () => hasMoved,
     finishDrag,
     dispose: () => {
       if (disposed) return;

@@ -77,6 +77,31 @@ describe('parseLrc', () => {
       { time: 5, text: 'valid' },
     ]);
   });
+
+  it('preserves bracketed labels after timestamps instead of stripping them as metadata', () => {
+    const lines = parseLrc('[00:12.34][Rap: Jay] 歌词\n[00:15.00][Chorus: All] 副歌');
+    expect(lines).toEqual([
+      { time: 12.34, text: '[Rap: Jay] 歌词' },
+      { time: 15, text: '[Chorus: All] 副歌' },
+    ]);
+  });
+
+  it('parses 4+ fractional digits and colon-separated sub-seconds', () => {
+    const lines = parseLrc(
+      [
+        '[00:12.3450]四位小数',
+        '[00:15.123456]六位小数',
+        '[00:20:34]冒号两位',
+        '[00:25:678]冒号三位',
+      ].join('\n'),
+    );
+    expect(lines).toEqual([
+      { time: 12.345, text: '四位小数' },
+      { time: 15.123, text: '六位小数' },
+      { time: 20.34, text: '冒号两位' },
+      { time: 25.678, text: '冒号三位' },
+    ]);
+  });
 });
 
 describe('findActiveLyricIndex', () => {
@@ -92,6 +117,8 @@ describe('findActiveLyricIndex', () => {
     expect(findActiveLyricIndex(lines, -1)).toBe(-1);
     expect(findActiveLyricIndex(lines, 4.999)).toBe(-1);
     expect(findActiveLyricIndex(lines, Number.NaN)).toBe(-1);
+    expect(findActiveLyricIndex(lines, Number.POSITIVE_INFINITY)).toBe(-1);
+    expect(findActiveLyricIndex(lines, Number.NEGATIVE_INFINITY)).toBe(-1);
   });
 
   it('finds the active line at and between timestamps', () => {

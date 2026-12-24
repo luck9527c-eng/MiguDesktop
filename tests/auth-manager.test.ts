@@ -166,18 +166,44 @@ function createFetch(
 }
 
 function createMainWebContents(options: { url?: string } = {}) {
+  const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+  let currentUrl = options.url ?? 'https://music.migu.cn/v5/';
   const executeJavaScript = vi.fn(
     async (_code: string, _userGesture?: boolean) => null,
   );
   const wc = {
     executeJavaScript,
-    getURL: vi.fn(() => options.url ?? 'https://music.migu.cn/v5/'),
+    getURL: vi.fn(() => currentUrl),
     isDestroyed: vi.fn(() => false),
-    on: vi.fn(),
+    on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+      const list = handlers.get(event) ?? [];
+      list.push(listener);
+      handlers.set(event, list);
+    }),
+    removeListener: vi.fn(
+      (event: string, listener: (...args: unknown[]) => void) => {
+        const list = handlers.get(event);
+        if (!list) return;
+        const idx = list.indexOf(listener);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+    ),
     reload: vi.fn(),
     mainFrame: { framesInSubtree: [] },
   };
-  return { wc: wc as unknown as WebContents, wcObject: wc, executeJavaScript };
+  return {
+    wc: wc as unknown as WebContents,
+    wcObject: wc,
+    executeJavaScript,
+    setUrl(next: string): void {
+      currentUrl = next;
+    },
+    emit(event: string, ...args: unknown[]): void {
+      for (const listener of [...(handlers.get(event) ?? [])]) {
+        listener(...args);
+      }
+    },
+  };
 }
 
 function createLoginWindowFake(scripts: {
@@ -334,8 +360,10 @@ function setupManager(
     cookies?: FakeCookies;
     mainWebContents?: ReturnType<typeof createMainWebContents>;
     createLoginWindow?: AuthManagerOptions['createLoginWindow'];
+    shouldShowManualLoginWindow?: AuthManagerOptions['shouldShowManualLoginWindow'];
     timers?: AuthManagerOptions['timers'];
     now?: () => number;
+    sleep?: AuthManagerOptions['sleep'];
   } = {},
 ) {
   const cookies = options.cookies ?? new FakeCookies();
@@ -357,10 +385,11 @@ function setupManager(
     getMainWindowWebContents: () => main.wc,
     reloadMainWindow,
     createLoginWindow,
+    shouldShowManualLoginWindow: options.shouldShowManualLoginWindow,
     timers: options.timers ?? timers.api,
     logger,
     now: options.now ?? (() => 1_700_000_000_000),
-    sleep: async () => {},
+    sleep: options.sleep ?? (async () => {}),
   });
   return {
     manager,
@@ -428,10 +457,11 @@ function createObserverWebContents(frames: unknown[]) {
 }
 
 describe('AuthManager startup one-shot check (no periodic token renewal)', () => {
-  it('schedules only a one-shot startup timeout and never sets a periodic keepalive interval', () => {
+  it('schedules only a zero-delay one-shot startup timeout and never sets a periodic keepalive interval', () => {
     const { manager, timers } = setupManager();
     manager.start();
     expect(timers.api.setTimeout).toHaveBeenCalledTimes(1);
+    expect(timers.api.setTimeout).toHaveBeenCalledWith(expect.any(Function), 0);
     expect(timers.api.setInterval).not.toHaveBeenCalled();
 
     manager.dispose();
@@ -929,6 +959,133 @@ describe('AuthManager auto-login', () => {
     expect(context.reloadMainWindow).toHaveBeenCalledTimes(1);
     expect(context.timers.intervals.size).toBe(0);
     expect(context.messages.join('\n')).toContain('outcome=manual-success');
+  });
+
+  it('wakes immediately on dom-ready and will-redirect without waiting for fallback poll sleep', async () => {
+    const cookies = new FakeCookies();
+    const credentialStore = new FakeCredentialStore();
+    credentialStore.saved = {
+      account: '13800138000',
+      password: 'PASSWORD_SECRET',
+      updatedAt: 1,
+    };
+    let formReady = false;
+    const login = createLoginWindowFake({
+      formProbe: () => ({ ready: formReady, captcha: false, secondary: false }),
+      submit: () => ({ submitted: true, captcha: false, secondary: false }),
+    });
+    const pendingSleeps: Array<() => void> = [];
+    const { manager, reloadMainWindow } = setupManager({
+      cookies,
+      credentialStore,
+      createLoginWindow: () => login.win,
+      sleep: () =>
+        new Promise<void>((resolve) => {
+          pendingSleeps.push(resolve);
+        }),
+      fetchHandler: () =>
+        makeResponse(
+          200,
+          { code: '000000', data: { usessionId: 'FAST_SID' } },
+          { pacmtoken: 'FAST_PAC' },
+        ),
+    });
+
+    const runPromise = manager.runStartupAuthCheck();
+    await flushAsync();
+    // Waiting in form probe because sleep never resolved yet; fire dom-ready to wake immediately.
+    expect(pendingSleeps.length).toBe(1);
+    formReady = true;
+    login.emitNav('dom-ready', 'https://passport.migu.cn/login');
+    await flushAsync();
+
+    // Waiting in outcome observer; fire will-redirect with relay token to wake immediately.
+    expect(pendingSleeps.length).toBe(2);
+    login.emitNav(
+      'will-redirect',
+      'https://y.migu.cn/app/v3/p/api/auth/index.html?token=FAST_RELAY_TOKEN',
+    );
+    const outcome = await runPromise;
+    expect(outcome.autoLogin).toBe('success');
+    expect(cookies.value('pacmtoken')).toBe('FAST_PAC');
+    expect(reloadMainWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers localStorage sync until main window reaches https://music.migu.cn during parallel startup', async () => {
+    const cookies = new FakeCookies();
+    const credentialStore = new FakeCredentialStore();
+    credentialStore.saved = {
+      account: '13800138000',
+      password: 'PASSWORD_SECRET',
+      updatedAt: 1,
+    };
+    const main = createMainWebContents({ url: 'about:blank' });
+    const login = createLoginWindowFake({
+      formProbe: () => ({ ready: true, captcha: false, secondary: false }),
+      submit: () => {
+        login.emitNav(
+          'will-redirect',
+          'https://y.migu.cn/app/v3/p/api/auth/index.html?token=EARLY_RELAY_TOKEN',
+        );
+        return { submitted: true, captcha: false, secondary: false };
+      },
+    });
+    const { manager, reloadMainWindow } = setupManager({
+      cookies,
+      credentialStore,
+      mainWebContents: main,
+      createLoginWindow: () => login.win,
+      fetchHandler: () =>
+        makeResponse(
+          200,
+          { code: '000000', data: { usessionId: 'EARLY_SID', userId: 'u42' } },
+          { pacmtoken: 'EARLY_PAC' },
+        ),
+    });
+
+    const outcome = await manager.runStartupAuthCheck();
+    expect(outcome.autoLogin).toBe('success');
+    expect(reloadMainWindow).toHaveBeenCalledTimes(1);
+    // Not synced while main window is still on about:blank.
+    expect(main.executeJavaScript).not.toHaveBeenCalled();
+
+    // Once main window navigates to https://music.migu.cn/v5/ and fires dom-ready, sync executes.
+    main.setUrl('https://music.migu.cn/v5/');
+    main.emit('dom-ready');
+    await flushAsync();
+    expect(main.executeJavaScript).toHaveBeenCalledTimes(1);
+    expect(main.executeJavaScript.mock.calls[0]![0]).toContain('mg_auth_utoken9');
+    expect(main.executeJavaScript.mock.calls[0]![0]).toContain('EARLY_SID');
+  });
+
+  it('defers showing the manual login window during hidden tray startup until the main window is shown', async () => {
+    const cookies = new FakeCookies();
+    const credentialStore = new FakeCredentialStore();
+    credentialStore.saved = {
+      account: '13800138000',
+      password: 'PASSWORD_SECRET',
+      updatedAt: 1,
+    };
+    const login = createLoginWindowFake({
+      formProbe: () => ({ ready: false, captcha: true, secondary: false }),
+    });
+    const { manager, messages } = setupManager({
+      cookies,
+      credentialStore,
+      createLoginWindow: () => login.win,
+      shouldShowManualLoginWindow: () => false,
+    });
+
+    const outcome = await manager.runStartupAuthCheck();
+    expect(outcome.autoLogin).toBe('captcha');
+    expect(login.rawWin.show).not.toHaveBeenCalled();
+    expect(login.rawWin.focus).not.toHaveBeenCalled();
+    expect(messages.join('\n')).toContain('deferred=true');
+
+    // User opens main window from system tray -> deferred login window is now presented.
+    manager.notifyMainWindowShown();
+    expect(login.rawWin.show).toHaveBeenCalledTimes(1);
+    expect(login.rawWin.focus).toHaveBeenCalledTimes(1);
   });
 });
 

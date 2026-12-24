@@ -5,6 +5,10 @@ import { truncateText } from './updater-utils';
 
 export type SurfaceMode = 'main' | 'mini';
 
+function escapeMenuLabel(text: string): string {
+  return text.replace(/&/g, '&&');
+}
+
 export interface TrayManagerOptions {
   iconPath: string;
   getPlayback: () => PlaybackState;
@@ -43,7 +47,7 @@ export class TrayManager {
    * Rebuild tooltip + context menu only when a visible field changed. Playback
    * progress ticks (~500ms) must never rebuild native tray menus.
    */
-  refresh(): void {
+  refresh(force = false): void {
     if (this.destroyed) return;
     const playback = this.options.getPlayback();
     const settings = this.options.getSettings();
@@ -58,7 +62,7 @@ export class TrayManager {
       settings.lyrics.locked ? '1' : '0',
       mode,
     ].join('\u0001');
-    if (key === this.lastRefreshKey) return;
+    if (!force && key === this.lastRefreshKey) return;
     this.lastRefreshKey = key;
 
     const tooltip = playback.title
@@ -76,9 +80,11 @@ export class TrayManager {
     mode: SurfaceMode,
   ): MenuItemConstructorOptions[] {
     const trackLabel = playback.title
-      ? truncateText(
-          `当前曲目：${playback.title}${playback.artist ? ` - ${playback.artist}` : ''}`,
-          72,
+      ? escapeMenuLabel(
+          truncateText(
+            `当前曲目：${playback.title}${playback.artist ? ` - ${playback.artist}` : ''}`,
+            72,
+          ),
         )
       : '未在播放';
 

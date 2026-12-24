@@ -107,7 +107,7 @@ describe('planLyricsWindowSync', () => {
       expect(plan).toMatchObject({
         skip: false,
         updateSyncedSettings: true,
-        setLocked: true,
+        setLocked: next.locked !== base.locked,
         sendSettings: true,
         layoutAction: 'none',
         resendLyricsState: false,
@@ -242,6 +242,7 @@ describe('planLyricsWindowSync', () => {
       }),
     ).toMatchObject({
       skip: false,
+      setLocked: true,
       layoutAction: 'show',
       resendLyricsState: true,
       resendPlayback: true,
@@ -255,6 +256,7 @@ describe('planLyricsWindowSync', () => {
         windowVisible: false,
       }),
     ).toMatchObject({
+      setLocked: true,
       layoutAction: 'hide',
       resendLyricsState: false,
       resendPlayback: false,
@@ -268,6 +270,7 @@ describe('planLyricsWindowSync', () => {
         windowVisible: false,
       }),
     ).toMatchObject({
+      setLocked: false,
       layoutAction: 'show',
       resendLyricsState: true,
       resendPlayback: true,

@@ -1,13 +1,13 @@
 import type { LyricLine } from './types';
 
-const TIME_TAG_PATTERN = /^\s*(\d{1,3}):(\d{1,2})(?:\.(\d{1,3}))?\s*$/;
+const TIME_TAG_PATTERN = /^\s*(\d{1,3}):(\d{1,2})(?:[.:](\d+))?\s*$/;
 const METADATA_TAG_PATTERN = /^\s*[a-zA-Z#][a-zA-Z0-9_-]*\s*:/;
 const OFFSET_PATTERN = /^\s*\[offset:\s*([+-]?\d+(?:\.\d+)?)\s*\]\s*$/im;
 
 function timestampToMs(minutes: string, seconds: string, fraction?: string): number {
   const mins = Number(minutes);
   const secs = Number(seconds);
-  const millis = fraction ? Number(fraction.padEnd(3, '0')) : 0;
+  const millis = fraction ? Number(fraction.slice(0, 3).padEnd(3, '0')) : 0;
   if (!Number.isFinite(mins) || !Number.isFinite(secs) || !Number.isFinite(millis)) {
     return Number.NaN;
   }
@@ -33,7 +33,7 @@ function parseLine(line: string, offsetMs: number): LyricLine[] {
       continue;
     }
 
-    if (METADATA_TAG_PATTERN.test(token)) {
+    if (times.length === 0 && METADATA_TAG_PATTERN.test(token)) {
       index = close + 1;
       continue;
     }
@@ -82,7 +82,7 @@ export function findActiveLyricIndex(
   lines: readonly LyricLine[],
   currentTime: number,
 ): number {
-  if (lines.length === 0 || Number.isNaN(currentTime)) return -1;
+  if (lines.length === 0 || !Number.isFinite(currentTime)) return -1;
   if (currentTime < lines[0]!.time) return -1;
 
   let low = 0;

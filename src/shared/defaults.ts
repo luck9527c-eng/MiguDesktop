@@ -197,8 +197,22 @@ function cleanText(value: unknown, maxLength: number): string {
   return value.replace(/\s+/g, ' ').trim().slice(0, maxLength);
 }
 
+const RASTER_DATA_IMAGE_PATTERN =
+  /^data:image\/(?:png|jpe?g|webp|gif|avif|bmp);base64,/i;
+const MAX_PAST_UPDATED_AT_SKEW_MS = 60_000;
+const MAX_FUTURE_UPDATED_AT_SKEW_MS = 5_000;
+
 function toNonNegativeNumber(value: unknown): number {
-  const num = typeof value === 'number' ? value : Number(value);
+  let num: number;
+  if (typeof value === 'number') {
+    num = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    num = Number(trimmed);
+  } else {
+    return 0;
+  }
   if (!Number.isFinite(num) || num < 0) return 0;
   return Math.round(num * 1000) / 1000;
 }
@@ -207,7 +221,7 @@ function sanitizeCoverUrl(value: unknown): string {
   if (typeof value !== 'string') return '';
   const raw = value.trim();
   if (!raw) return '';
-  if (raw.startsWith('data:image/')) {
+  if (RASTER_DATA_IMAGE_PATTERN.test(raw)) {
     return raw.length <= 500_000 ? raw : '';
   }
   try {
@@ -235,7 +249,11 @@ export function sanitizePlaybackState(
 
   const rawUpdatedAt = input.updatedAt;
   const updatedAt =
-    typeof rawUpdatedAt === 'number' && Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0
+    typeof rawUpdatedAt === 'number' &&
+    Number.isFinite(rawUpdatedAt) &&
+    rawUpdatedAt > 0 &&
+    rawUpdatedAt >= now - MAX_PAST_UPDATED_AT_SKEW_MS &&
+    rawUpdatedAt <= now + MAX_FUTURE_UPDATED_AT_SKEW_MS
       ? rawUpdatedAt
       : now;
 

@@ -92,12 +92,14 @@ describe('lyrics drag controller', () => {
       dragMove: vi.fn(),
       endDrag: vi.fn(),
     } as unknown as Pick<LyricsApi, 'startDrag' | 'dragMove' | 'endDrag'>;
+    const onDragStarted = vi.fn();
     const onDragFinished = vi.fn();
     let locked = options.locked === true;
     const controller = createDragController({
       card,
       api,
       isLocked: () => locked,
+      onDragStarted,
       onDragFinished,
       requestAnimationFrame: frames.requestAnimationFrame,
       cancelAnimationFrame: frames.cancelAnimationFrame,
@@ -107,7 +109,9 @@ describe('lyrics drag controller', () => {
       type: string,
       overrides: Partial<{
         pointerId: number;
+        pointerType: string;
         button: number;
+        buttons: number;
         clientX: number;
         clientY: number;
         target: unknown;
@@ -116,7 +120,9 @@ describe('lyrics drag controller', () => {
     ): PointerEvent => {
       const event = {
         pointerId: 1,
+        pointerType: 'mouse',
         button: 0,
+        buttons: type === 'pointerup' ? 0 : 1,
         clientX: 10,
         clientY: 20,
         target: { closest: () => null },
@@ -133,6 +139,7 @@ describe('lyrics drag controller', () => {
       api,
       controller,
       pointer,
+      onDragStarted,
       onDragFinished,
       setLocked: (value: boolean) => {
         locked = value;
@@ -144,11 +151,19 @@ describe('lyrics drag controller', () => {
     const ctx = setup();
     ctx.pointer('pointerdown');
     expect(ctx.api.startDrag).toHaveBeenCalledTimes(1);
+    expect(ctx.onDragStarted).toHaveBeenCalledTimes(1);
     expect(ctx.controller.isDragging()).toBe(true);
+    expect(ctx.controller.hasMoved()).toBe(false);
 
-    ctx.pointer('pointermove');
-    ctx.pointer('pointermove');
-    ctx.pointer('pointermove');
+    // 0px pointermove does not schedule dragMove or mark as moved.
+    ctx.pointer('pointermove', { clientX: 10, clientY: 20 });
+    expect(ctx.frames.requestAnimationFrame).not.toHaveBeenCalled();
+    expect(ctx.controller.hasMoved()).toBe(false);
+
+    ctx.pointer('pointermove', { clientX: 15, clientY: 20 });
+    ctx.pointer('pointermove', { clientX: 18, clientY: 20 });
+    ctx.pointer('pointermove', { clientX: 22, clientY: 20 });
+    expect(ctx.controller.hasMoved()).toBe(true);
     expect(ctx.frames.requestAnimationFrame).toHaveBeenCalledTimes(1);
     expect(ctx.frames.pending()).toBe(1);
     expect(ctx.api.dragMove).not.toHaveBeenCalled();
@@ -156,16 +171,31 @@ describe('lyrics drag controller', () => {
     ctx.frames.flush();
     expect(ctx.api.dragMove).toHaveBeenCalledTimes(1);
 
-    ctx.pointer('pointermove');
+    ctx.pointer('pointermove', { clientX: 30, clientY: 20 });
     expect(ctx.frames.requestAnimationFrame).toHaveBeenCalledTimes(2);
     ctx.frames.flush();
     expect(ctx.api.dragMove).toHaveBeenCalledTimes(2);
   });
 
+  it('finishes drag immediately when mouse pointermove reports left button released', () => {
+    const ctx = setup();
+    ctx.pointer('pointerdown');
+    const releasedMove = ctx.pointer('pointermove', {
+      pointerType: 'mouse',
+      buttons: 0,
+      clientX: 40,
+      clientY: 20,
+    });
+    expect(ctx.controller.isDragging()).toBe(false);
+    expect(ctx.api.dragMove).not.toHaveBeenCalled();
+    expect(ctx.api.endDrag).toHaveBeenCalledTimes(1);
+    expect(ctx.onDragFinished).toHaveBeenCalledWith(releasedMove);
+  });
+
   it('cancels a pending move frame on finishDrag and notifies with the pointer event', () => {
     const ctx = setup();
     ctx.pointer('pointerdown');
-    ctx.pointer('pointermove');
+    ctx.pointer('pointermove', { clientX: 25, clientY: 20 });
     const pendingId = ctx.frames.requestAnimationFrame.mock.results[0]?.value;
     const upEvent = ctx.pointer('pointerup', { pointerId: 1 });
     expect(ctx.frames.cancelAnimationFrame).toHaveBeenCalledWith(pendingId);
@@ -204,7 +234,7 @@ describe('lyrics drag controller', () => {
 
     ctx.setLocked(false);
     ctx.pointer('pointerdown');
-    ctx.pointer('pointermove');
+    ctx.pointer('pointermove', { clientX: 25, clientY: 20 });
     expect(ctx.frames.pending()).toBe(1);
     ctx.controller.dispose();
     expect(ctx.api.endDrag).toHaveBeenCalledTimes(1);
@@ -369,6 +399,31 @@ describe('lyrics taskbar hover controller', () => {
     expect(ctx.windowTarget.count('mousemove')).toBe(0);
     expect(ctx.windowTarget.count('resize')).toBe(0);
     expect(ctx.documentTarget.count('mouseleave')).toBe(0);
+  });
+
+  it('supports reset(), invalidateMouseThrough(), and forced syncMode reconciliation', () => {
+    const ctx = setup();
+    ctx.windowTarget.dispatch('mousemove', { clientX: 150, clientY: 60 });
+    expect(ctx.setMouseThrough).toHaveBeenCalledTimes(1);
+    expect(ctx.setMouseThrough).toHaveBeenLastCalledWith(false);
+
+    // reset() clears hovered, class, rect cache, and dedupe state.
+    ctx.controller.reset();
+    expect(ctx.classList.toggle).toHaveBeenLastCalledWith('is-hovered', false);
+    ctx.controller.syncMode();
+    expect(ctx.setMouseThrough).toHaveBeenCalledTimes(2);
+    expect(ctx.setMouseThrough).toHaveBeenLastCalledWith(true);
+
+    // Forced syncMode re-pushes even when value matches previous deduped value.
+    ctx.controller.syncMode(true);
+    expect(ctx.setMouseThrough).toHaveBeenCalledTimes(3);
+    expect(ctx.setMouseThrough).toHaveBeenLastCalledWith(true);
+
+    // invalidateMouseThrough() also forces next push.
+    ctx.controller.invalidateMouseThrough();
+    ctx.controller.syncMode({ clientX: 500, clientY: 500 });
+    expect(ctx.setMouseThrough).toHaveBeenCalledTimes(4);
+    expect(ctx.setMouseThrough).toHaveBeenLastCalledWith(true);
   });
 });
 
@@ -653,5 +708,43 @@ describe('lyrics scroll controller', () => {
     expect(ctx.current.lineMock.classList.toggle).not.toHaveBeenCalled();
     expect(ctx.current.textMock.style.setProperty).not.toHaveBeenCalled();
     expect(ctx.controller.isReducedMotion()).toBe(true);
+    expect(ctx.controller.getNextWakeDelayMs()).toBeNull();
+  });
+
+  it('reports static pause wake delays, handles timer sleep jumps, and pauses when idle', () => {
+    const ctx = createScrollControllerSetup({
+      current: { clientWidth: 200, textWidth: 400 },
+    });
+    ctx.controller.resetCurrent();
+    ctx.controller.update({
+      now: 0,
+      currentKey: 'static|long-line',
+      nextKey: 'next|none',
+      currentSyncActive: false,
+      sweepRatio: 0,
+    });
+    // Start pause lasts 1200ms -> wake delay should allow sleeping instead of rAF.
+    expect(ctx.controller.getNextWakeDelayMs()).toBe(1200);
+
+    // Waking after 1205ms sleep advances smoothly into travel phase (wake delay 0).
+    ctx.controller.update({
+      now: 1205,
+      currentKey: 'static|long-line',
+      nextKey: 'next|none',
+      currentSyncActive: false,
+      sweepRatio: 0,
+    });
+    expect(ctx.controller.getNextWakeDelayMs()).toBe(0);
+
+    // Idle mode pauses static scroll and returns null wake delay.
+    ctx.controller.update({
+      now: 1300,
+      currentKey: 'static|idle',
+      nextKey: 'next|none',
+      currentSyncActive: false,
+      sweepRatio: 0,
+      pauseStaticScroll: true,
+    });
+    expect(ctx.controller.getNextWakeDelayMs()).toBeNull();
   });
 });

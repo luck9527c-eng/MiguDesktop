@@ -60,6 +60,8 @@ const pauseIcon = playBtn.querySelector<SVGElement>('.ico-pause');
 const moonIcon = themeBtn.querySelector<SVGElement>('.ico-moon');
 const sunIcon = themeBtn.querySelector<SVGElement>('.ico-sun');
 
+const SWEEP_MIN_INTERVAL_MS = 33;
+
 let lyricsState: LyricsState = createIdleLyricsState();
 let playback: PlaybackState = createIdlePlaybackState();
 let lyricsSettings: LyricsSettings = createDefaultLyricsSettings();
@@ -72,10 +74,17 @@ let lastRenderedActiveKey = '';
 let lastRenderedCurrentText: string | null = null;
 let lastRenderedNextText: string | null = null;
 let lastSweepValue = '';
-let lastProgressWidth = '';
+let lastSweepUpdateAt = 0;
+let lastProgressTransform = '';
 let rafId: number | null = null;
+let wakeTimerId: ReturnType<typeof setTimeout> | null = null;
+let lastLyricWakeDelayMs: number | null = null;
 let lastProgressUpdateAt = 0;
 let layoutRefreshRaf: number | null = null;
+let receivedLyricsPush = false;
+let receivedPlaybackPush = false;
+let receivedSettingsPush = false;
+let receivedTaskbarThemePush = false;
 let disposed = false;
 let unsubscribeLyrics: Unsubscribe | null = null;
 let unsubscribePlayback: Unsubscribe | null = null;
@@ -234,26 +243,43 @@ function triggerLineGlide(key: string): void {
   currentLineWrap.classList.add('is-entering');
 }
 
-function setSweepPercent(percent: number): void {
+function setSweepPercent(
+  percent: number,
+  frameNow: number = performance.now(),
+  force = false,
+): void {
   const clamped = Math.min(100, Math.max(0, percent));
-  const value = `${clamped.toFixed(1)}%`;
+  // Quantize to 0.5% steps to limit redundant CSS gradient repaints.
+  const quantized = Math.round(clamped * 2) / 2;
+  const value = `${quantized.toFixed(1)}%`;
   if (value === lastSweepValue) return;
+  const isBoundary = quantized <= 0 || quantized >= 100;
+  if (
+    !force &&
+    !isBoundary &&
+    playback.isPlaying === true &&
+    frameNow - lastSweepUpdateAt < SWEEP_MIN_INTERVAL_MS
+  ) {
+    return;
+  }
+  lastSweepUpdateAt = frameNow;
   lastSweepValue = value;
   currentLineText.style.setProperty('--sweep', value);
 }
 
-function updateTrackProgress(nowTime: number): void {
+function updateTrackProgress(nowTime: number, force = false): void {
+  if (lyricsSettings.surface === 'taskbar') return;
   const now = performance.now();
-  if (now - lastProgressUpdateAt < 180) return;
+  if (!force && now - lastProgressUpdateAt < 180) return;
   lastProgressUpdateAt = now;
   const ratio =
     playback.duration > 0 && Number.isFinite(playback.duration)
       ? Math.min(1, Math.max(0, nowTime / playback.duration))
       : 0;
-  const value = `${(ratio * 100).toFixed(1)}%`;
-  if (value === lastProgressWidth) return;
-  lastProgressWidth = value;
-  progressFill.style.width = value;
+  const value = `scaleX(${ratio.toFixed(4)})`;
+  if (value === lastProgressTransform) return;
+  lastProgressTransform = value;
+  progressFill.style.transform = value;
 }
 
 const scrollController = createScrollController({
@@ -284,25 +310,34 @@ dragController = createDragController({
   api,
   isLocked: () => lyricsSettings.locked,
   windowTarget: window,
+  onDragStarted: () => {
+    taskbarHover.syncMode(true);
+  },
   onDragFinished: (event) => {
+    taskbarHover.invalidateMouseThrough();
     taskbarHover.syncMode(
       event ? { clientX: event.clientX, clientY: event.clientY } : null,
+      true,
     );
   },
 });
 
-function renderLyricsFrame(frameNow: number = performance.now()): void {
+function renderLyricsFrame(
+  frameNow: number = performance.now(),
+  forceUpdate = false,
+): void {
   if (disposed) return;
   const title = (lyricsState.title || playback.title).trim();
   const artist = (lyricsState.artist || playback.artist).trim();
   const nowTime = effectiveTime();
-  updateTrackProgress(nowTime);
+  updateTrackProgress(nowTime, forceUpdate);
 
   let currentText = '';
   let nextText = '';
   let sweepPercent = 100;
   let syncActive = false;
   let activeIndex = -1;
+  let lyricWakeDelayMs: number | null = null;
 
   if (lyricsState.status === 'idle' && !title) {
     currentText = 'MiguDesktop · 等待播放';
@@ -322,12 +357,19 @@ function renderLyricsFrame(frameNow: number = performance.now()): void {
     const lines = lyricsState.lines;
     activeIndex = findActiveLyricIndex(lines, nowTime);
     if (activeIndex < 0) {
-      const firstText = lines[0]?.text ?? '';
+      const firstLine = lines[0];
+      const firstText = firstLine?.text ?? '';
       triggerLineGlide(`pre:${lyricsState.trackKey}:${firstText}`);
       currentText = firstText;
       nextText = lines[1]?.text ?? '';
       // Pre-intro: keep line subtly unplayed before first timestamp hits.
       sweepPercent = 0;
+      if (playback.isPlaying === true && firstLine) {
+        lyricWakeDelayMs =
+          firstLine.time > nowTime
+            ? Math.max(16, Math.ceil((firstLine.time - nowTime) * 1000))
+            : 0;
+      }
     } else {
       const active = lines[activeIndex]!;
       const upcoming = lines[activeIndex + 1];
@@ -344,6 +386,18 @@ function renderLyricsFrame(frameNow: number = performance.now()): void {
       const sweep = ((nowTime - active.time) / lineDuration) * 100;
       sweepPercent = sweep;
       syncActive = playback.isPlaying === true;
+      if (playback.isPlaying === true) {
+        if (sweepPercent < 100) {
+          lyricWakeDelayMs = 0;
+        } else if (upcoming) {
+          lyricWakeDelayMs =
+            upcoming.time > nowTime
+              ? Math.max(16, Math.ceil((upcoming.time - nowTime) * 1000))
+              : 0;
+        } else {
+          lyricWakeDelayMs = null;
+        }
+      }
     }
   } else {
     const fallback = title
@@ -354,13 +408,15 @@ function renderLyricsFrame(frameNow: number = performance.now()): void {
     nextText = '';
   }
 
+  lastLyricWakeDelayMs = lyricWakeDelayMs;
+
   const currentChanged = lastRenderedCurrentText !== currentText;
   const nextChanged = lastRenderedNextText !== nextText;
   if (currentChanged) setLineText(currentLineText, currentText);
   if (nextChanged) setNextLineText(nextText);
   lastRenderedCurrentText = currentText;
   lastRenderedNextText = nextText;
-  setSweepPercent(sweepPercent);
+  setSweepPercent(sweepPercent, frameNow, forceUpdate || currentChanged);
 
   const lineIdentity = `${lyricsState.status}|${lyricsState.trackKey}|${activeIndex}`;
   const currentKey = `${syncActive ? 'sync' : 'static'}|${lineIdentity}|${currentText}`;
@@ -374,39 +430,81 @@ function renderLyricsFrame(frameNow: number = performance.now()): void {
     nextKey,
     currentSyncActive: syncActive,
     sweepRatio: Math.min(1, Math.max(0, sweepPercent / 100)),
+    pauseStaticScroll: lyricsState.status === 'idle',
   });
 }
 
-function shouldRunLyricAnimation(): boolean {
-  if (disposed || document.hidden) return false;
-  if (playback.isPlaying === true && lyricsState.status === 'ready') return true;
-  if (scrollController.isReducedMotion()) return false;
-  return scrollController.isAnyOverflowing();
+function clearWakeTimer(): void {
+  if (wakeTimerId !== null) {
+    clearTimeout(wakeTimerId);
+    wakeTimerId = null;
+  }
 }
 
-function syncAnimationLoop(): void {
-  if (disposed) return;
-  const shouldAnimate = shouldRunLyricAnimation();
-  if (shouldAnimate && rafId === null) {
-    const tick = (timestamp: number): void => {
-      rafId = null;
-      if (!shouldRunLyricAnimation()) return;
-      renderLyricsFrame(timestamp);
-      if (shouldRunLyricAnimation()) {
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-    rafId = window.requestAnimationFrame(tick);
-  } else if (!shouldAnimate && rafId !== null) {
+function stopAnimationLoop(): void {
+  clearWakeTimer();
+  if (rafId !== null) {
     window.cancelAnimationFrame(rafId);
     rafId = null;
   }
 }
 
+function computeAnimationWakeDelayMs(): number | null {
+  if (disposed || document.hidden || lyricsState.status === 'idle') {
+    return null;
+  }
+  const lyricDelay = lastLyricWakeDelayMs;
+  const scrollDelay = scrollController.isReducedMotion()
+    ? null
+    : scrollController.getNextWakeDelayMs();
+  if (lyricDelay === 0 || scrollDelay === 0) return 0;
+  if (lyricDelay !== null && scrollDelay !== null) {
+    return Math.min(lyricDelay, scrollDelay);
+  }
+  return lyricDelay ?? scrollDelay;
+}
+
+function syncAnimationLoop(): void {
+  if (disposed) return;
+  const wakeDelay = computeAnimationWakeDelayMs();
+  if (wakeDelay === null) {
+    stopAnimationLoop();
+    return;
+  }
+  if (wakeDelay === 0) {
+    clearWakeTimer();
+    if (layoutRefreshRaf !== null) {
+      window.cancelAnimationFrame(layoutRefreshRaf);
+      layoutRefreshRaf = null;
+    }
+    if (rafId === null) {
+      const tick = (timestamp: number): void => {
+        rafId = null;
+        if (disposed || document.hidden) return;
+        renderLyricsFrame(timestamp);
+        syncAnimationLoop();
+      };
+      rafId = window.requestAnimationFrame(tick);
+    }
+    return;
+  }
+  if (rafId !== null) {
+    window.cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  clearWakeTimer();
+  wakeTimerId = setTimeout(() => {
+    wakeTimerId = null;
+    if (disposed || document.hidden) return;
+    renderLyricsFrame(performance.now());
+    syncAnimationLoop();
+  }, wakeDelay);
+}
+
 function scheduleLayoutRefresh(): void {
   if (disposed) return;
   scrollController.markDirty();
-  if (layoutRefreshRaf !== null) return;
+  if (rafId !== null || layoutRefreshRaf !== null) return;
   layoutRefreshRaf = window.requestAnimationFrame(() => {
     layoutRefreshRaf = null;
     if (disposed) return;
@@ -432,7 +530,7 @@ function renderPlaybackControls(): void {
   renderCover(playback.coverUrl);
 }
 
-function applySettings(): void {
+function applySettings(options: { render?: boolean } = {}): void {
   const settings = lyricsSettings;
   const isTaskbar = settings.surface === 'taskbar';
   root.dataset.surface = isTaskbar ? 'taskbar' : 'floating';
@@ -441,6 +539,10 @@ function applySettings(): void {
   root.style.setProperty('--lyric-accent', settings.accentColor);
   root.style.setProperty('--lyric-font-size', `${settings.fontSize}px`);
   applyTheme();
+
+  if (settings.locked) {
+    dragController?.finishDrag();
+  }
 
   fontDownBtn.disabled = settings.fontSize <= LYRICS_FONT_SIZE_MIN;
   fontUpBtn.disabled = settings.fontSize >= LYRICS_FONT_SIZE_MAX;
@@ -455,14 +557,16 @@ function applySettings(): void {
 
   taskbarHover.syncMode();
   scrollController.markDirty();
-  renderLyricsFrame();
-  syncAnimationLoop();
+  if (options.render !== false) {
+    renderLyricsFrame(performance.now(), true);
+    syncAnimationLoop();
+  }
 }
 
 function applyPlayback(state: PlaybackState): void {
   playback = state;
   renderPlaybackControls();
-  renderLyricsFrame();
+  renderLyricsFrame(performance.now(), true);
   syncAnimationLoop();
 }
 
@@ -480,10 +584,7 @@ function cleanupRenderer(): void {
   unsubscribeTaskbarTheme = null;
   unsubscribeThemeMedia = null;
   uiEvents.abort();
-  if (rafId !== null) {
-    window.cancelAnimationFrame(rafId);
-    rafId = null;
-  }
+  stopAnimationLoop();
   if (layoutRefreshRaf !== null) {
     window.cancelAnimationFrame(layoutRefreshRaf);
     layoutRefreshRaf = null;
@@ -502,6 +603,7 @@ coverImg.addEventListener(
   'load',
   () => {
     if (loadedCoverUrl && coverImg.getAttribute('src') === loadedCoverUrl) {
+      failedCoverUrl = '';
       cover.classList.add('has-image');
     }
   },
@@ -526,13 +628,15 @@ playBtn.addEventListener(
   'click',
   () => {
     if (!playback.canControl) return;
+    receivedPlaybackPush = true;
     playback = {
       ...playback,
+      currentTime: effectiveTime(),
       isPlaying: !playback.isPlaying,
       updatedAt: Date.now(),
     };
     renderPlaybackControls();
-    renderLyricsFrame();
+    renderLyricsFrame(performance.now(), true);
     syncAnimationLoop();
     runCommand('playPause');
   },
@@ -575,10 +679,14 @@ document.addEventListener(
   'visibilitychange',
   () => {
     if (disposed) return;
-    if (!document.hidden) {
-      taskbarHover.syncMode();
+    if (document.hidden) {
+      taskbarHover.reset();
+      dragController?.finishDrag();
+    } else {
+      taskbarHover.invalidateMouseThrough();
+      taskbarHover.syncMode(true);
       scrollController.markDirty();
-      renderLyricsFrame();
+      renderLyricsFrame(performance.now(), true);
     }
     syncAnimationLoop();
   },
@@ -586,19 +694,23 @@ document.addEventListener(
 );
 
 unsubscribeLyrics = api.onLyricsState((state) => {
+  receivedLyricsPush = true;
   lyricsState = state;
   renderPlaybackControls();
-  renderLyricsFrame();
+  renderLyricsFrame(performance.now(), true);
   syncAnimationLoop();
 });
 unsubscribePlayback = api.onPlaybackChanged((state) => {
+  receivedPlaybackPush = true;
   applyPlayback(state);
 });
 unsubscribeSettings = api.onSettingsChanged((settings) => {
+  receivedSettingsPush = true;
   lyricsSettings = settings;
   applySettings();
 });
 unsubscribeTaskbarTheme = api.onTaskbarThemeChanged((theme) => {
+  receivedTaskbarThemePush = true;
   taskbarTheme = theme;
   if (!manualTheme) applyTheme();
 });
@@ -611,13 +723,13 @@ api
   .getSnapshot()
   .then((snapshot) => {
     if (disposed) return;
-    lyricsState = snapshot.lyrics;
-    playback = snapshot.playback;
-    lyricsSettings = snapshot.settings;
-    taskbarTheme = snapshot.taskbarTheme ?? null;
-    applySettings();
+    if (!receivedLyricsPush) lyricsState = snapshot.lyrics;
+    if (!receivedPlaybackPush) playback = snapshot.playback;
+    if (!receivedSettingsPush) lyricsSettings = snapshot.settings;
+    if (!receivedTaskbarThemePush) taskbarTheme = snapshot.taskbarTheme ?? null;
+    applySettings({ render: false });
     renderPlaybackControls();
-    renderLyricsFrame();
+    renderLyricsFrame(performance.now(), true);
     syncAnimationLoop();
   })
   .catch((error: unknown) => {

@@ -106,7 +106,11 @@ export interface LimitedResponseReader {
 
 export interface LimitedResponseLike {
   headers?: { get(name: string): string | null } | null;
-  body?: { getReader(): LimitedResponseReader } | null;
+  body?: {
+    getReader(): LimitedResponseReader;
+    cancel?(reason?: unknown): Promise<void> | void;
+    locked?: boolean;
+  } | null;
   text?(): Promise<string>;
 }
 
@@ -144,6 +148,27 @@ export async function readResponseTextWithLimit(
   }
   const contentLength = parseContentLength(response);
   if (contentLength !== null && contentLength > maxBytes) {
+    try {
+      const body = response.body;
+      if (body && body.locked !== true) {
+        if (typeof body.cancel === 'function') {
+          await body.cancel('response-too-large');
+        } else if (typeof body.getReader === 'function') {
+          const reader = body.getReader();
+          try {
+            await reader.cancel('response-too-large');
+          } finally {
+            try {
+              reader.releaseLock?.();
+            } catch {
+              // Reader may already be released after cancellation.
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore cancellation failures; the oversized payload is rejected below.
+    }
     throw new Error(`Response exceeds ${maxBytes} byte limit`);
   }
 

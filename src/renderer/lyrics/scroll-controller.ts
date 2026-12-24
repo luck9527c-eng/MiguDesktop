@@ -1,10 +1,13 @@
 import {
+  DEFAULT_LYRIC_SCROLL_CONFIG,
   advanceSyncLyricScrollState,
   advanceStaticLyricScrollState,
   computeOverflowPx,
   createSyncLyricScrollState,
   createStaticLyricScrollState,
+  getStaticScrollCycleMs,
   getStaticScrollOffset,
+  getStaticScrollTravelMs,
   isLyricOverflowing,
   type SyncLyricScrollState,
   type StaticLyricScrollState,
@@ -60,6 +63,7 @@ export interface ScrollFrameInput {
   nextKey: string;
   currentSyncActive: boolean;
   sweepRatio: number;
+  pauseStaticScroll?: boolean;
 }
 
 export interface ScrollController {
@@ -69,7 +73,47 @@ export interface ScrollController {
   resetNext(): void;
   isAnyOverflowing(): boolean;
   isReducedMotion(): boolean;
+  getNextWakeDelayMs(): number | null;
   dispose(): void;
+}
+
+function getStaticLineWakeDelayMs(
+  overflowPx: number,
+  elapsedMs: number,
+  reducedMotion: boolean,
+): number | null {
+  if (reducedMotion || !isLyricOverflowing(overflowPx)) return null;
+  const config = DEFAULT_LYRIC_SCROLL_CONFIG;
+  const cycleMs = getStaticScrollCycleMs(overflowPx, config);
+  if (cycleMs <= 0) return null;
+  const travelMs = getStaticScrollTravelMs(overflowPx, config);
+  let phase = elapsedMs % cycleMs;
+  if (phase < 0) phase += cycleMs;
+
+  if (phase < config.staticStartPauseMs) {
+    return Math.max(1, Math.ceil(config.staticStartPauseMs - phase));
+  }
+  phase -= config.staticStartPauseMs;
+
+  if (phase < travelMs) return 0;
+  phase -= travelMs;
+
+  if (phase < config.staticEndPauseMs) {
+    return Math.max(1, Math.ceil(config.staticEndPauseMs - phase));
+  }
+  return 0;
+}
+
+function computeStaticDeltaMs(
+  rawDelta: number,
+  pauseRemainingMs: number | null,
+): number {
+  if (!Number.isFinite(rawDelta) || rawDelta <= 0) return 0;
+  const cap =
+    pauseRemainingMs !== null && pauseRemainingMs > 0
+      ? Math.max(120, pauseRemainingMs + 16)
+      : 120;
+  return Math.min(cap, rawDelta);
 }
 
 export function createScrollController(
@@ -85,6 +129,8 @@ export function createScrollController(
   let metricsDirty = true;
   let reducedMotion = false;
   let lastUpdateNow: number | null = null;
+  let lastCurrentSyncActive = false;
+  let lastStaticScrollPaused = false;
   let disposed = false;
   let currentSyncState: SyncLyricScrollState = createSyncLyricScrollState();
   let currentStaticState: StaticLyricScrollState =
@@ -198,6 +244,7 @@ export function createScrollController(
   function resetCurrent(): void {
     currentSyncState = createSyncLyricScrollState();
     currentStaticState = createStaticLyricScrollState();
+    lastCurrentSyncActive = false;
     writeOffset('current', elements.currentText, 0);
     metricsDirty = true;
   }
@@ -218,10 +265,10 @@ export function createScrollController(
 
     const rawDelta =
       lastUpdateNow === null ? 0 : input.now - lastUpdateNow;
-    const deltaMs = Number.isFinite(rawDelta)
-      ? Math.max(0, Math.min(120, rawDelta))
-      : 0;
     lastUpdateNow = input.now;
+    lastCurrentSyncActive = input.currentSyncActive;
+    const pauseStatic = input.pauseStaticScroll === true;
+    lastStaticScrollPaused = pauseStatic;
 
     if (input.currentSyncActive) {
       if (isLyricOverflowing(currentOverflowPx) && !reducedMotion) {
@@ -237,12 +284,25 @@ export function createScrollController(
         currentSyncState = createSyncLyricScrollState();
         writeOffset('current', elements.currentText, 0);
       }
+    } else if (pauseStatic) {
+      currentSyncState = createSyncLyricScrollState();
+      currentStaticState = createStaticLyricScrollState(input.currentKey);
+      writeOffset('current', elements.currentText, 0);
     } else {
       currentSyncState = createSyncLyricScrollState();
+      const currentPauseRemaining = getStaticLineWakeDelayMs(
+        currentOverflowPx,
+        currentStaticState.elapsedMs,
+        reducedMotion,
+      );
+      const currentDeltaMs = computeStaticDeltaMs(
+        rawDelta,
+        currentPauseRemaining,
+      );
       currentStaticState = advanceStaticLyricScrollState(currentStaticState, {
         key: input.currentKey,
         overflowPx: currentOverflowPx,
-        deltaMs,
+        deltaMs: currentDeltaMs,
         reducedMotion,
       });
       writeOffset(
@@ -256,21 +316,53 @@ export function createScrollController(
       );
     }
 
-    nextStaticState = advanceStaticLyricScrollState(nextStaticState, {
-      key: input.nextKey,
-      overflowPx: nextOverflowPx,
-      deltaMs,
-      reducedMotion,
-    });
-    writeOffset(
-      'next',
-      elements.nextText,
-      getStaticScrollOffset(
+    if (pauseStatic) {
+      nextStaticState = createStaticLyricScrollState(input.nextKey);
+      writeOffset('next', elements.nextText, 0);
+    } else {
+      const nextPauseRemaining = getStaticLineWakeDelayMs(
         nextOverflowPx,
         nextStaticState.elapsedMs,
         reducedMotion,
-      ),
+      );
+      const nextDeltaMs = computeStaticDeltaMs(rawDelta, nextPauseRemaining);
+      nextStaticState = advanceStaticLyricScrollState(nextStaticState, {
+        key: input.nextKey,
+        overflowPx: nextOverflowPx,
+        deltaMs: nextDeltaMs,
+        reducedMotion,
+      });
+      writeOffset(
+        'next',
+        elements.nextText,
+        getStaticScrollOffset(
+          nextOverflowPx,
+          nextStaticState.elapsedMs,
+          reducedMotion,
+        ),
+      );
+    }
+  }
+
+  function getNextWakeDelayMs(): number | null {
+    if (disposed || reducedMotion || lastStaticScrollPaused) return null;
+    const currentDelay = lastCurrentSyncActive
+      ? null
+      : getStaticLineWakeDelayMs(
+          currentOverflowPx,
+          currentStaticState.elapsedMs,
+          reducedMotion,
+        );
+    const nextDelay = getStaticLineWakeDelayMs(
+      nextOverflowPx,
+      nextStaticState.elapsedMs,
+      reducedMotion,
     );
+    if (currentDelay === 0 || nextDelay === 0) return 0;
+    if (currentDelay !== null && nextDelay !== null) {
+      return Math.min(currentDelay, nextDelay);
+    }
+    return currentDelay ?? nextDelay;
   }
 
   function dispose(): void {
@@ -295,6 +387,7 @@ export function createScrollController(
       isLyricOverflowing(currentOverflowPx) ||
       isLyricOverflowing(nextOverflowPx),
     isReducedMotion: () => reducedMotion,
+    getNextWakeDelayMs,
     dispose,
   };
 }

@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => {
     readonly options: Record<string, unknown>;
     readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
     visible = false;
+    minimized = false;
     destroyed = false;
 
     constructor(options: Record<string, unknown>) {
@@ -52,6 +53,14 @@ const mocks = vi.hoisted(() => {
     isVisible(): boolean {
       return this.visible && !this.destroyed;
     }
+
+    isMinimized(): boolean {
+      return this.minimized && !this.destroyed;
+    }
+
+    restore = vi.fn(() => {
+      this.minimized = false;
+    });
 
     show(): void {
       if (!this.destroyed) this.visible = true;
@@ -111,10 +120,13 @@ function setup() {
     preloadPath: 'settings-preload.js',
     htmlPath: 'settings.html',
     assetsDir: 'missing-assets',
-    isQuitting: () => false,
     onHidden,
   });
   return { controller, onHidden };
+}
+
+function flushImmediate(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 describe('SettingsWindowController on-demand renderer lifecycle', () => {
@@ -138,7 +150,7 @@ describe('SettingsWindowController on-demand renderer lifecycle', () => {
     expect('backgroundThrottling' in webPreferences).toBe(false);
   });
 
-  it('destroys the window on hide and notifies onHidden exactly once', () => {
+  it('hides immediately, defers destroy via setImmediate, and notifies onHidden exactly once', async () => {
     const { controller, onHidden } = setup();
     controller.show();
     const win = mocks.FakeBrowserWindow.instances.at(-1)!;
@@ -146,9 +158,15 @@ describe('SettingsWindowController on-demand renderer lifecycle', () => {
     expect(controller.isVisible()).toBe(true);
 
     controller.hide();
-    expect(win.destroyed).toBe(true);
+    expect(controller.isVisible()).toBe(false);
+    expect(win.visible).toBe(false);
+    expect(win.destroyed).toBe(false);
     expect(onHidden).toHaveBeenCalledTimes(1);
     controller.hide();
+    expect(onHidden).toHaveBeenCalledTimes(1);
+
+    await flushImmediate();
+    expect(win.destroyed).toBe(true);
     expect(onHidden).toHaveBeenCalledTimes(1);
 
     controller.show();
@@ -156,8 +174,46 @@ describe('SettingsWindowController on-demand renderer lifecycle', () => {
     expect(win2).not.toBe(win);
     expect(win2.destroyed).toBe(false);
     controller.hide();
+    await flushImmediate();
     expect(win2.destroyed).toBe(true);
     expect(onHidden).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not let a deferred destroy from an older window affect a newly shown window', async () => {
+    const { controller, onHidden } = setup();
+    controller.show();
+    const win1 = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win1.emit('ready-to-show');
+
+    controller.hide();
+    expect(onHidden).toHaveBeenCalledTimes(1);
+    controller.show();
+    const win2 = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win2.emit('ready-to-show');
+    expect(win2).not.toBe(win1);
+
+    await flushImmediate();
+    expect(win1.destroyed).toBe(true);
+    expect(win2.destroyed).toBe(false);
+    expect(controller.isVisible()).toBe(true);
+    expect(onHidden).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports minimized windows as not visible and restores them on show()', () => {
+    const { controller } = setup();
+    controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win.emit('ready-to-show');
+    expect(controller.isVisible()).toBe(true);
+
+    win.minimized = true;
+    expect(controller.isVisible()).toBe(false);
+
+    win.focus.mockClear();
+    controller.show();
+    expect(win.restore).toHaveBeenCalledTimes(1);
+    expect(win.focus).toHaveBeenCalledTimes(1);
+    expect(controller.isVisible()).toBe(true);
   });
 
   it('lets a normal close event destroy the window and notifies once', () => {

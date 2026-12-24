@@ -27,6 +27,7 @@ function subscribe<T>(
   channel: string,
   listener: (payload: T) => void,
 ): () => void {
+  if (typeof listener !== 'function') return () => {};
   const wrapped = (_event: IpcRendererEvent, payload: T): void => {
     listener(payload);
   };

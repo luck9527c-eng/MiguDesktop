@@ -199,6 +199,17 @@ export function validateAccelerator(accelerator: string): AcceleratorValidation 
     modifiers.push(modifier);
   }
 
+  if (
+    modifiers.includes('CommandOrControl') &&
+    modifiers.includes('Control')
+  ) {
+    return {
+      valid: false,
+      accelerator: raw,
+      error: '修饰键重复：CommandOrControl 与 Control 不能同时使用',
+    };
+  }
+
   const key = normalizeKeyToken(keyToken);
   if (!key) {
     return { valid: false, accelerator: raw, error: `不支持的按键：${keyToken}` };
@@ -381,8 +392,29 @@ export function formatAcceleratorForDisplay(accelerator: string): string {
     .join('+');
 }
 
+function canonicalizeAcceleratorForConflict(
+  accelerator: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === 'darwin') {
+    return accelerator;
+  }
+  const tokens = accelerator.split('+');
+  const key = tokens.pop()!;
+  const modifiers = tokens.map((token) =>
+    token === 'CommandOrControl' ? 'Control' : token,
+  );
+  modifiers.sort(
+    (a, b) =>
+      MODIFIER_ORDER.indexOf(a as (typeof MODIFIER_ORDER)[number]) -
+      MODIFIER_ORDER.indexOf(b as (typeof MODIFIER_ORDER)[number]),
+  );
+  return [...modifiers, key].join('+');
+}
+
 export function findDuplicateAccelerators(
   bindings: ShortcutBindings,
+  platform: NodeJS.Platform = process.platform,
 ): ShortcutConflicts {
   const groups = new Map<string, ShortcutAction[]>();
   for (const action of SHORTCUT_ACTIONS) {
@@ -390,7 +422,10 @@ export function findDuplicateAccelerators(
     if (!raw) continue;
     const validation = validateAccelerator(raw);
     if (!validation.valid) continue;
-    const key = validation.accelerator;
+    const key = canonicalizeAcceleratorForConflict(
+      validation.accelerator,
+      platform,
+    );
     const group = groups.get(key);
     if (group) group.push(action);
     else groups.set(key, [action]);

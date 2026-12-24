@@ -23,6 +23,7 @@ export class MiniPlayerController {
   private win: BrowserWindow | null = null;
   private loaded = false;
   private pendingShow = false;
+  private applyingPosition = false;
   private moveTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPlayback: PlaybackState = createIdlePlaybackState();
   private idleDestroyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -131,18 +132,25 @@ export class MiniPlayerController {
   }
 
   private applyPosition(win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
     const point = resolveMiniPlayerPosition(
       this.options.getPosition(),
       getBoundsDisplays(),
     );
-    win.setPosition(point.x, point.y, false);
+    this.applyingPosition = true;
+    try {
+      win.setPosition(point.x, point.y, false);
+    } finally {
+      this.applyingPosition = false;
+    }
   }
 
   private schedulePositionSave(win: BrowserWindow): void {
+    if (this.applyingPosition || win.isDestroyed() || !win.isVisible()) return;
     if (this.moveTimer !== null) clearTimeout(this.moveTimer);
     this.moveTimer = setTimeout(() => {
       this.moveTimer = null;
-      if (win.isDestroyed()) return;
+      if (win.isDestroyed() || !win.isVisible() || win.isMinimized()) return;
       const [x, y] = win.getPosition();
       if (Number.isFinite(x) && Number.isFinite(y)) {
         this.options.savePosition({ x: Math.round(x), y: Math.round(y) });
@@ -155,7 +163,7 @@ export class MiniPlayerController {
     if (this.moveTimer === null) return;
     clearTimeout(this.moveTimer);
     this.moveTimer = null;
-    if (!this.win || this.win.isDestroyed()) return;
+    if (!this.win || this.win.isDestroyed() || this.win.isMinimized()) return;
     const [x, y] = this.win.getPosition();
     if (Number.isFinite(x) && Number.isFinite(y)) {
       this.options.savePosition({ x: Math.round(x), y: Math.round(y) });
@@ -166,7 +174,6 @@ export class MiniPlayerController {
     this.clearIdleDestroyTimer();
     const win = this.ensureWindow();
     this.pendingShow = true;
-    this.applyPosition(win);
     if (this.loaded) this.reveal(win);
   }
 
@@ -181,6 +188,7 @@ export class MiniPlayerController {
     this.clearIdleDestroyTimer();
     const win = this.ensureWindow();
     if (this.loaded && win.isVisible()) {
+      if (win.isMinimized()) win.restore();
       win.focus();
       return;
     }

@@ -87,6 +87,8 @@ describe('validateAccelerator', () => {
       ['', '不能为空'],
       ['Ctrl+Alt', '缺少主按键'],
       ['Ctrl+Ctrl+A', '修饰键重复'],
+      ['CommandOrControl+Control+A', '修饰键重复'],
+      ['CmdOrCtrl+Ctrl+Space', '修饰键重复'],
       ['Ctrl+Banana', '不支持的按键'],
       ['Bogus+A', '未知的修饰键'],
       ['A', '修饰键'],
@@ -191,6 +193,21 @@ describe('findDuplicateAccelerators', () => {
     expect(conflicts.toggleMiniPlayer).toBeUndefined();
     expect(conflicts.toggleDesktopLyrics).toBeUndefined();
   });
+
+  it('treats CommandOrControl and Control as equivalent on non-macOS platforms', () => {
+    const bindings: ShortcutBindings = {
+      ...DEFAULT_ACCELERATORS,
+      playPause: 'CommandOrControl+Alt+X',
+      nextTrack: 'Control+Alt+X',
+    };
+    const winConflicts = findDuplicateAccelerators(bindings, 'win32');
+    expect(winConflicts.playPause).toEqual(['nextTrack']);
+    expect(winConflicts.nextTrack).toEqual(['playPause']);
+
+    const macConflicts = findDuplicateAccelerators(bindings, 'darwin');
+    expect(macConflicts.playPause).toBeUndefined();
+    expect(macConflicts.nextTrack).toBeUndefined();
+  });
 });
 
 describe('ShortcutManager', () => {
@@ -232,6 +249,24 @@ describe('ShortcutManager', () => {
     expect(statuses.playPause.error).toContain('下一首');
     expect(statuses.nextTrack.error).toContain('播放 / 暂停');
     expect(registrar.registered.has('Control+Alt+X')).toBe(false);
+    expect(registrar.registered.size).toBe(4);
+  });
+
+  it('detects CommandOrControl vs Control conflicts when applying on non-macOS', () => {
+    if (process.platform === 'darwin') return;
+    const registrar = new FakeRegistrar();
+    const manager = new ShortcutManager(registrar);
+    const statuses = manager.apply(
+      config({
+        playPause: 'CommandOrControl+Alt+X',
+        nextTrack: 'Ctrl+Alt+X',
+      }),
+      makeHandlers([]),
+    );
+    expect(statuses.playPause.registered).toBe(false);
+    expect(statuses.nextTrack.registered).toBe(false);
+    expect(statuses.playPause.error).toContain('重复');
+    expect(statuses.nextTrack.error).toContain('重复');
     expect(registrar.registered.size).toBe(4);
   });
 

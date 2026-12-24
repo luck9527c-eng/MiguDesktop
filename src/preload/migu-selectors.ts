@@ -19,6 +19,7 @@ export interface RectLike {
 
 export interface ElementLike {
   tagName?: string;
+  childElementCount?: number;
   textContent?: string | null;
   innerText?: string | null;
   disabled?: boolean;
@@ -329,10 +330,18 @@ export function extractText(
   for (const selector of selectors) {
     const matches = queryAll(root, selector);
     for (const element of matches) {
-      const raw =
-        typeof element.innerText === 'string' && element.innerText.trim()
-          ? element.innerText
-          : element.textContent;
+      let raw: string | null | undefined;
+      if (element.childElementCount === 0) {
+        raw =
+          typeof element.textContent === 'string' && element.textContent.trim()
+            ? element.textContent
+            : element.innerText;
+      } else {
+        raw =
+          typeof element.innerText === 'string' && element.innerText.trim()
+            ? element.innerText
+            : element.textContent;
+      }
       const text = cleanText(raw, maxLength);
       if (text) return text;
     }
@@ -496,19 +505,33 @@ export function extractMiguMetadata(
   options: MiguMetadataOptions = {},
 ): MiguMetadata {
   const parsedTitle = parseDocumentTitle(options.documentTitle);
+  const domTitle = cleanMetadataTitle(
+    extractText(root, MIGU_SELECTORS.title, 200),
+  );
+  const titleFromDocument = !domTitle && Boolean(parsedTitle.title);
 
   let title =
-    cleanMetadataTitle(extractText(root, MIGU_SELECTORS.title, 200)) ||
+    domTitle ||
     parsedTitle.title ||
     cleanMetadataTitle(options.mediaTitle) ||
     deriveTitleFromMediaSrc(options.mediaSrc);
 
+  const canUseParsedArtist =
+    Boolean(parsedTitle.artist) &&
+    (titleFromDocument ||
+      (Boolean(title) &&
+        Boolean(parsedTitle.title) &&
+        title.toLowerCase() === parsedTitle.title.toLowerCase()));
+
   let artist =
     cleanText(extractText(root, MIGU_SELECTORS.artist, 160), 160) ||
-    parsedTitle.artist;
+    (canUseParsedArtist ? parsedTitle.artist : '');
 
   if (artist && title && artist === title) {
-    artist = parsedTitle.artist && parsedTitle.artist !== title ? parsedTitle.artist : '';
+    artist =
+      canUseParsedArtist && parsedTitle.artist !== title
+        ? parsedTitle.artist
+        : '';
   }
 
   const coverUrl = readCoverUrl(root, options.baseUrl);

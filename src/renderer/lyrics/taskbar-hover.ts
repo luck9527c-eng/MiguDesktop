@@ -29,7 +29,12 @@ export interface TaskbarHoverOptions {
 export interface TaskbarHoverController {
   setHovered(hovered: boolean): void;
   invalidateRect(): void;
-  syncMode(point?: { clientX: number; clientY: number } | null): void;
+  invalidateMouseThrough(): void;
+  reset(): void;
+  syncMode(
+    point?: { clientX: number; clientY: number } | null | boolean,
+    force?: boolean,
+  ): void;
   dispose(): void;
 }
 
@@ -63,6 +68,18 @@ export function createTaskbarHoverController(
 
   const invalidateRect = (): void => {
     cachedRect = null;
+  };
+
+  const invalidateMouseThrough = (): void => {
+    lastMouseThrough = null;
+  };
+
+  const reset = (): void => {
+    if (disposed) return;
+    hovered = false;
+    card.classList.toggle('is-hovered', false);
+    invalidateRect();
+    lastMouseThrough = null;
   };
 
   const getRect = (): CardRect => {
@@ -133,9 +150,15 @@ export function createTaskbarHoverController(
   };
 
   const syncMode = (
-    point?: { clientX: number; clientY: number } | null,
+    pointOrForce?: { clientX: number; clientY: number } | null | boolean,
+    force = false,
   ): void => {
     if (disposed) return;
+    const resolvedForce =
+      typeof pointOrForce === 'boolean' ? pointOrForce : force === true;
+    const point =
+      typeof pointOrForce === 'boolean' ? undefined : pointOrForce;
+    if (resolvedForce) lastMouseThrough = null;
     invalidateRect();
     if (!canHover()) {
       applyHovered(false);
@@ -153,6 +176,8 @@ export function createTaskbarHoverController(
     }
     if (options.isDragging()) {
       applyHovered(true);
+      pushMouseThrough(false);
+      return;
     }
     pushMouseThrough(!hovered);
   };
@@ -188,6 +213,8 @@ export function createTaskbarHoverController(
   return {
     setHovered,
     invalidateRect,
+    invalidateMouseThrough,
+    reset,
     syncMode,
     dispose: () => {
       if (disposed) return;

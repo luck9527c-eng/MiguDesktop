@@ -227,6 +227,18 @@ describe('usability and text extraction', () => {
     expect(extractText(root, ['.first', '.second'])).toBe('夜曲');
     expect(extractText(rootFrom({}), ['.first'])).toBe('');
     expect(extractText(null, ['.first'])).toBe('');
+
+    let innerTextAccessed = false;
+    const leafElement: ElementLike = {
+      childElementCount: 0,
+      textContent: '  晴天  ',
+      get innerText() {
+        innerTextAccessed = true;
+        return 'forced-reflow';
+      },
+    };
+    expect(extractText(rootFrom({ '.leaf': leafElement }), ['.leaf'])).toBe('晴天');
+    expect(innerTextAccessed).toBe(false);
   });
 });
 
@@ -357,6 +369,23 @@ describe('extractMiguMetadata', () => {
       artist: '周杰伦',
       coverUrl: 'https://music.migu.cn/covers/a.png',
     });
+  });
+
+  it('does not borrow a stale documentTitle artist when DOM title differs', () => {
+    const root = rootFrom({
+      '[class*="player"] [class*="song-name"]': el({ textContent: '新歌' }),
+    });
+    expect(
+      extractMiguMetadata(root, {
+        documentTitle: '旧歌 - 旧歌手 - 咪咕音乐',
+      }),
+    ).toEqual({ title: '新歌', artist: '', coverUrl: '' });
+
+    expect(
+      extractMiguMetadata(root, {
+        documentTitle: '新歌 - 正确歌手 - 咪咕音乐',
+      }),
+    ).toEqual({ title: '新歌', artist: '正确歌手', coverUrl: '' });
   });
 
   it('avoids treating a duplicated title element as the artist', () => {

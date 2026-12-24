@@ -20,6 +20,10 @@ describe('lyric scroll overflow measurement', () => {
     expect(computeOverflowPx(180, 200)).toBe(0);
     expect(computeOverflowPx(Number.NaN, 200)).toBe(0);
     expect(computeOverflowPx(200, Number.POSITIVE_INFINITY)).toBe(0);
+    expect(computeOverflowPx(200, 0)).toBe(0);
+    expect(computeOverflowPx(0, 200)).toBe(0);
+    expect(computeOverflowPx(200, -10)).toBe(0);
+    expect(computeOverflowPx(-10, -20)).toBe(0);
   });
 
   it('rounds fractional overflow up and treats <=1px as non-scrolling', () => {
@@ -63,7 +67,15 @@ describe('synced lyric scroll linked to sweep progress', () => {
     expect(getSyncScrollOffset(overflow, 2)).toBe(-overflow);
     expect(getSyncScrollOffset(overflow, 0.5, true)).toBe(0);
     expect(getSyncScrollOffset(overflow, Number.NaN)).toBe(0);
+    expect(getSyncScrollOffset(overflow, Number.POSITIVE_INFINITY)).toBe(0);
     expect(getSyncScrollOffset(0, 0.5)).toBe(0);
+    expect(
+      getSyncScrollOffset(overflow, 0.5, false, {
+        ...DEFAULT_LYRIC_SCROLL_CONFIG,
+        syncStartHoldRatio: Number.NaN,
+        syncEndHoldRatio: Number.POSITIVE_INFINITY,
+      }),
+    ).toBeLessThan(0);
   });
 
   it('resets to 0px immediately when switching to a new lyric line', () => {

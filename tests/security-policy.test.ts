@@ -197,14 +197,15 @@ describe('bounded response reader', () => {
     );
   });
 
-  it('rejects Content-Length above the limit before reading the body', async () => {
+  it('rejects Content-Length above the limit before reading the body and cancels the stream', async () => {
     const read = vi.fn();
+    const readerCancel = vi.fn(async () => undefined);
     const response: LimitedResponseLike = {
       headers: { get: (name) => (name === 'content-length' ? '100' : null) },
       body: {
         getReader: () => ({
           read,
-          cancel: vi.fn(async () => undefined),
+          cancel: readerCancel,
         }),
       },
     };
@@ -212,6 +213,37 @@ describe('bounded response reader', () => {
       /exceeds/i,
     );
     expect(read).not.toHaveBeenCalled();
+    expect(readerCancel).toHaveBeenCalledTimes(1);
+
+    const bodyCancel = vi.fn(async () => undefined);
+    const getReader = vi.fn();
+    const streamResponse: LimitedResponseLike = {
+      headers: { get: (name) => (name === 'content-length' ? '100' : null) },
+      body: {
+        locked: false,
+        cancel: bodyCancel,
+        getReader,
+      },
+    };
+    await expect(readResponseTextWithLimit(streamResponse, 32)).rejects.toThrow(
+      /exceeds/i,
+    );
+    expect(bodyCancel).toHaveBeenCalledTimes(1);
+    expect(getReader).not.toHaveBeenCalled();
+
+    const lockedCancel = vi.fn(async () => undefined);
+    const lockedResponse: LimitedResponseLike = {
+      headers: { get: (name) => (name === 'content-length' ? '100' : null) },
+      body: {
+        locked: true,
+        cancel: lockedCancel,
+        getReader: vi.fn(),
+      },
+    };
+    await expect(readResponseTextWithLimit(lockedResponse, 32)).rejects.toThrow(
+      /exceeds/i,
+    );
+    expect(lockedCancel).not.toHaveBeenCalled();
   });
 
   it('cancels the stream immediately when the byte budget is exceeded', async () => {

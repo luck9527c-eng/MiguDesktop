@@ -23,7 +23,7 @@ export const CLEAR_PAC_MTOKEN_URL_PATTERN =
   '*://*.migu.cn/mgateway/api/clearPacMtoken*';
 export const MUSIC_V5_URL = 'https://music.migu.cn/v5/';
 
-export const INITIAL_CHECK_DELAY_MS = 2500;
+export const INITIAL_CHECK_DELAY_MS = 0;
 export const AUTH_REQUEST_TIMEOUT_MS = 10_000;
 export const RELAY_COOKIE_FALLBACK_TTL_MS = 2 * 60 * 60 * 1000;
 export const PENDING_SUBMISSION_TTL_MS = 2 * 60 * 1000;
@@ -31,7 +31,9 @@ export const PENDING_SUBMISSION_POLL_MS = 1000;
 export const MANUAL_LOGIN_POLL_MS = 1000;
 export const AUTO_LOGIN_READY_TIMEOUT_MS = 15_000;
 export const AUTO_LOGIN_OUTCOME_TIMEOUT_MS = 20_000;
-export const AUTO_LOGIN_POLL_INTERVAL_MS = 500;
+export const AUTO_LOGIN_FORM_POLL_INTERVAL_MS = 100;
+export const AUTO_LOGIN_OUTCOME_POLL_INTERVAL_MS = 150;
+export const AUTO_LOGIN_POLL_INTERVAL_MS = AUTO_LOGIN_FORM_POLL_INTERVAL_MS;
 export const AUTO_LOGIN_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
 const SCRIPT_TIMEOUT_MS = 5000;
 const MAX_TOKEN_LENGTH = 4096;
@@ -98,6 +100,7 @@ export interface AuthManagerOptions {
   getMainWindowWebContents: () => WebContents | null;
   reloadMainWindow: () => void;
   createLoginWindow: (options: LoginWindowCreateOptions) => BrowserWindow;
+  shouldShowManualLoginWindow?: () => boolean;
   timers?: Partial<AuthTimerApi>;
   logger?: AuthLogger;
   now?: () => number;
@@ -108,6 +111,7 @@ export interface AuthManagerOptions {
   autoLoginReadyTimeoutMs?: number;
   autoLoginOutcomeTimeoutMs?: number;
   autoLoginPollIntervalMs?: number;
+  autoLoginOutcomePollIntervalMs?: number;
   manualLoginPollMs?: number;
   scriptTimeoutMs?: number;
 }
@@ -1141,7 +1145,8 @@ export class AuthManager {
   private readonly initialCheckDelayMs: number;
   private readonly autoLoginReadyTimeoutMs: number;
   private readonly autoLoginOutcomeTimeoutMs: number;
-  private readonly autoLoginPollIntervalMs: number;
+  private readonly autoLoginFormPollIntervalMs: number;
+  private readonly autoLoginOutcomePollIntervalMs: number;
   private readonly manualLoginPollMs: number;
   private readonly scriptTimeoutMs: number;
   private readonly observedWebContents = new WeakSet<object>();
@@ -1154,7 +1159,9 @@ export class AuthManager {
   private autoLoginBlocked = false;
   private autoLoginCooldownUntil = 0;
   private autoLoginWindow: BrowserWindow | null = null;
+  private deferredManualLoginShow = false;
   private manualRelayCleanup: (() => void) | null = null;
+  private mainStorageSyncCleanup: (() => void) | null = null;
   private logoutGeneration = 0;
   private fallbackDeviceId: string | null = null;
 
@@ -1175,8 +1182,12 @@ export class AuthManager {
       options.autoLoginReadyTimeoutMs ?? AUTO_LOGIN_READY_TIMEOUT_MS;
     this.autoLoginOutcomeTimeoutMs =
       options.autoLoginOutcomeTimeoutMs ?? AUTO_LOGIN_OUTCOME_TIMEOUT_MS;
-    this.autoLoginPollIntervalMs =
-      options.autoLoginPollIntervalMs ?? AUTO_LOGIN_POLL_INTERVAL_MS;
+    this.autoLoginFormPollIntervalMs =
+      options.autoLoginPollIntervalMs ?? AUTO_LOGIN_FORM_POLL_INTERVAL_MS;
+    this.autoLoginOutcomePollIntervalMs =
+      options.autoLoginOutcomePollIntervalMs ??
+      options.autoLoginPollIntervalMs ??
+      AUTO_LOGIN_OUTCOME_POLL_INTERVAL_MS;
     this.manualLoginPollMs = options.manualLoginPollMs ?? MANUAL_LOGIN_POLL_MS;
     this.scriptTimeoutMs = options.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS;
   }
@@ -1243,6 +1254,103 @@ export class AuthManager {
     }
   }
 
+  private createWakeableWaiter(): {
+    wake: () => void;
+    wait: (ms: number) => Promise<void>;
+  } {
+    let woken = false;
+    let resolver: (() => void) | null = null;
+    return {
+      wake: () => {
+        woken = true;
+        if (resolver) {
+          const fn = resolver;
+          resolver = null;
+          fn();
+        }
+      },
+      wait: (ms: number) => {
+        if (woken) {
+          woken = false;
+          return Promise.resolve();
+        }
+        if (this.options.sleep) {
+          return new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = (): void => {
+              if (settled) return;
+              settled = true;
+              if (resolver === finish) resolver = null;
+              woken = false;
+              resolve();
+            };
+            resolver = finish;
+            void this.sleep(ms).then(finish);
+          });
+        }
+        return new Promise<void>((resolve) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            if (resolver === finish) resolver = null;
+            woken = false;
+            resolve();
+          };
+          resolver = finish;
+          timer = setTimeout(finish, ms);
+          try {
+            (timer as unknown as { unref?: () => void }).unref?.();
+          } catch {
+            // Ignore unref failures on non-Node timers.
+          }
+        });
+      },
+    };
+  }
+
+  private clearMainStorageSync(): void {
+    if (this.mainStorageSyncCleanup) {
+      try {
+        this.mainStorageSyncCleanup();
+      } catch {
+        // Ignore cleanup failures.
+      }
+      this.mainStorageSyncCleanup = null;
+    }
+  }
+
+  private showAutoLoginWindow(win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
+    try {
+      win.show();
+    } catch {
+      // Window may be closing concurrently.
+    }
+    try {
+      win.focus();
+    } catch {
+      // Window may be closing concurrently.
+    }
+  }
+
+  notifyMainWindowShown(): void {
+    if (this.disposed || !this.deferredManualLoginShow) return;
+    const win = this.autoLoginWindow;
+    if (!win || win.isDestroyed()) {
+      this.deferredManualLoginShow = false;
+      return;
+    }
+    this.deferredManualLoginShow = false;
+    this.showAutoLoginWindow(win);
+    this.logInfo(formatAuthEventMeta('manual-login-window-shown'));
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -1252,6 +1360,7 @@ export class AuthManager {
       this.initialTimer = null;
     }
     this.clearPendingSubmission();
+    this.clearMainStorageSync();
     this.destroyAutoLoginWindow(this.autoLoginWindow);
     this.autoLoginInProgress = false;
   }
@@ -1266,6 +1375,7 @@ export class AuthManager {
     this.autoLoginBlocked = true;
     this.autoLoginCooldownUntil = 0;
     this.clearPendingSubmission();
+    this.clearMainStorageSync();
     this.destroyAutoLoginWindow(this.autoLoginWindow);
     this.logInfo(formatAuthEventMeta('explicit-logout'));
   }
@@ -1280,6 +1390,7 @@ export class AuthManager {
     this.autoLoginBlocked = true;
     this.autoLoginCooldownUntil = 0;
     this.clearPendingSubmission();
+    this.clearMainStorageSync();
     this.destroyAutoLoginWindow(this.autoLoginWindow);
     this.logInfo(formatAuthEventMeta('saved-credentials-cleared'));
   }
@@ -1564,11 +1675,7 @@ export class AuthManager {
       return false;
     }
     const mainWc = this.options.getMainWindowWebContents();
-    if (
-      mainWc &&
-      !safeWebContentsDestroyed(mainWc) &&
-      isMusicMainFrameUrl(safeGetUrl(mainWc))
-    ) {
+    if (mainWc && !safeWebContentsDestroyed(mainWc)) {
       const storagePayload: Record<string, string> = {
         mg_auth_utoken: utoken,
         mg_auth_utoken9: utoken,
@@ -1597,10 +1704,61 @@ export class AuthManager {
       const syncScript = `(() => { try { if (location.origin !== 'https://music.migu.cn') return; const data = ${JSON.stringify(
         storagePayload,
       )}; const keys = Object.keys(localStorage); for (let i = 0; i < keys.length; i += 1) { const existing = keys[i]; if (/^mg_auth_utoken\\d*$/.test(existing)) localStorage.setItem(existing, data.mg_auth_utoken); if (data.mg_auth_sid && /^mg_auth_sid\\d*$/.test(existing)) localStorage.setItem(existing, data.mg_auth_sid); } for (const k of Object.keys(data)) { localStorage.setItem(k, data[k]); } } catch {} })()`;
-      await this.runScriptWithTimeout(mainWc, syncScript, this.scriptTimeoutMs);
+      if (isMusicMainFrameUrl(safeGetUrl(mainWc))) {
+        this.clearMainStorageSync();
+        await this.runScriptWithTimeout(mainWc, syncScript, this.scriptTimeoutMs);
+      } else {
+        this.scheduleDeferredMainStorageSync(
+          mainWc,
+          syncScript,
+          expectedLogoutGen,
+        );
+      }
     }
 
     return !this.disposed && this.logoutGeneration === expectedLogoutGen;
+  }
+
+  private scheduleDeferredMainStorageSync(
+    mainWc: WebContents,
+    syncScript: string,
+    expectedLogoutGen: number,
+  ): void {
+    this.clearMainStorageSync();
+    if (typeof mainWc.on !== 'function') return;
+    let synced = false;
+    const trySync = (): void => {
+      if (synced) return;
+      if (
+        this.isCancelledByLogoutOrDispose(expectedLogoutGen) ||
+        safeWebContentsDestroyed(mainWc)
+      ) {
+        this.clearMainStorageSync();
+        return;
+      }
+      if (!isMusicMainFrameUrl(safeGetUrl(mainWc))) return;
+      synced = true;
+      this.clearMainStorageSync();
+      void this.runScriptWithTimeout(mainWc, syncScript, this.scriptTimeoutMs);
+    };
+    try {
+      mainWc.on('dom-ready', trySync);
+      mainWc.on('did-navigate', trySync);
+      this.mainStorageSyncCleanup = () => {
+        const emitter = mainWc as unknown as {
+          removeListener?: (
+            event: string,
+            listener: (...args: unknown[]) => void,
+          ) => void;
+        };
+        if (typeof emitter?.removeListener === 'function') {
+          emitter.removeListener('dom-ready', trySync);
+          emitter.removeListener('did-navigate', trySync);
+        }
+      };
+    } catch {
+      this.mainStorageSyncCleanup = null;
+    }
   }
 
   async runStartupAuthCheck(): Promise<StartupAuthCheckOutcome> {
@@ -1750,17 +1908,29 @@ export class AuthManager {
       }
 
       // Attach relay URL listeners BEFORE submitting so fast redirects are
-      // never missed.
+      // never missed and immediately wake the outcome observer.
       const relayRef = { token: '' };
+      const outcomeWaiter = this.createWakeableWaiter();
       const onRelayUrl = (_event: unknown, navUrl: string): void => {
         const token = extractRelayToken(navUrl);
-        if (token) relayRef.token = token;
+        if (token) {
+          relayRef.token = token;
+          outcomeWaiter.wake();
+          return;
+        }
+        if (isMusicV5CallbackUrl(navUrl)) {
+          outcomeWaiter.wake();
+        }
+      };
+      const onOutcomeLoad = (): void => {
+        outcomeWaiter.wake();
       };
       try {
         if (typeof win.webContents.on === 'function') {
           win.webContents.on('will-navigate', onRelayUrl);
           win.webContents.on('did-navigate', onRelayUrl);
           win.webContents.on('will-redirect', onRelayUrl);
+          win.webContents.on('did-finish-load', onOutcomeLoad);
           cleanupRelayListeners = () => {
             try {
               const emitter = win?.webContents as unknown as {
@@ -1782,6 +1952,7 @@ export class AuthManager {
                   'will-redirect',
                   onRelayUrl as (...args: unknown[]) => void,
                 );
+                emitter.removeListener('did-finish-load', onOutcomeLoad);
               }
             } catch {
               // Ignore cleanup errors on destroyed windows.
@@ -1822,6 +1993,7 @@ export class AuthManager {
         baselineToken,
         relayRef,
         startLogoutGen,
+        outcomeWaiter,
       );
       if (this.isCancelledByLogoutOrDispose(startLogoutGen)) {
         this.destroyAutoLoginWindow(win);
@@ -1878,25 +2050,59 @@ export class AuthManager {
     const deadline = this.nowMs() + this.autoLoginReadyTimeoutMs;
     const maxAttempts = Math.max(
       1,
-      Math.ceil(this.autoLoginReadyTimeoutMs / this.autoLoginPollIntervalMs) +
-        2,
+      Math.ceil(
+        this.autoLoginReadyTimeoutMs / this.autoLoginFormPollIntervalMs,
+      ) + 2,
     );
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (this.isCancelledByLogoutOrDispose(startLogoutGen)) return 'timeout';
-      if (win.isDestroyed()) return 'window-closed';
-      const raw = await this.runScriptWithTimeout(
-        win.webContents,
-        AUTO_LOGIN_FORM_PROBE_SCRIPT,
-        this.scriptTimeoutMs,
-      );
-      const probe = parseLoginFormProbe(raw);
-      if (probe.captcha) return 'captcha';
-      if (probe.secondary) return 'secondary';
-      if (probe.ready) return 'ready';
-      if (this.nowMs() >= deadline) return 'timeout';
-      await this.sleep(this.autoLoginPollIntervalMs);
+    const waiter = this.createWakeableWaiter();
+    const onReadyEvent = (): void => {
+      waiter.wake();
+    };
+    let cleanupListeners: (() => void) | null = null;
+    try {
+      if (typeof win.webContents?.on === 'function') {
+        win.webContents.on('dom-ready', onReadyEvent);
+        win.webContents.on('did-finish-load', onReadyEvent);
+        cleanupListeners = () => {
+          try {
+            const emitter = win.webContents as unknown as {
+              removeListener?: (
+                event: string,
+                listener: (...args: unknown[]) => void,
+              ) => void;
+            };
+            if (typeof emitter?.removeListener === 'function') {
+              emitter.removeListener('dom-ready', onReadyEvent);
+              emitter.removeListener('did-finish-load', onReadyEvent);
+            }
+          } catch {
+            // Ignore cleanup errors on destroyed windows.
+          }
+        };
+      }
+    } catch {
+      // Fallback polling still runs below.
     }
-    return 'timeout';
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (this.isCancelledByLogoutOrDispose(startLogoutGen)) return 'timeout';
+        if (win.isDestroyed()) return 'window-closed';
+        const raw = await this.runScriptWithTimeout(
+          win.webContents,
+          AUTO_LOGIN_FORM_PROBE_SCRIPT,
+          this.scriptTimeoutMs,
+        );
+        const probe = parseLoginFormProbe(raw);
+        if (probe.captcha) return 'captcha';
+        if (probe.secondary) return 'secondary';
+        if (probe.ready) return 'ready';
+        if (this.nowMs() >= deadline) return 'timeout';
+        await waiter.wait(this.autoLoginFormPollIntervalMs);
+      }
+      return 'timeout';
+    } finally {
+      cleanupListeners?.();
+    }
   }
 
   private async observeAutoLoginOutcome(
@@ -1904,6 +2110,7 @@ export class AuthManager {
     baselineToken: string,
     relayRef: { token: string },
     startLogoutGen: number,
+    waiter: { wait: (ms: number) => Promise<void> },
   ): Promise<
     | 'success'
     | 'captcha'
@@ -1916,8 +2123,9 @@ export class AuthManager {
     const deadline = this.nowMs() + this.autoLoginOutcomeTimeoutMs;
     const maxAttempts = Math.max(
       1,
-      Math.ceil(this.autoLoginOutcomeTimeoutMs / this.autoLoginPollIntervalMs) +
-        2,
+      Math.ceil(
+        this.autoLoginOutcomeTimeoutMs / this.autoLoginOutcomePollIntervalMs,
+      ) + 2,
     );
     let callbackSeen = false;
     const attemptedRelayTokens = new Set<string>();
@@ -1974,7 +2182,7 @@ export class AuthManager {
           logFinalDiag('timeout-on-callback');
           return 'timeout';
         }
-        await this.sleep(this.autoLoginPollIntervalMs);
+        await waiter.wait(this.autoLoginOutcomePollIntervalMs);
         continue;
       }
       if (!callbackSeen) {
@@ -2007,7 +2215,7 @@ export class AuthManager {
         logFinalDiag('timeout');
         return 'timeout';
       }
-      await this.sleep(this.autoLoginPollIntervalMs);
+      await waiter.wait(this.autoLoginOutcomePollIntervalMs);
     }
     logFinalDiag('timeout');
     return 'timeout';
@@ -2184,19 +2392,23 @@ export class AuthManager {
       this.manualRelayCleanup = null;
     }
 
-    if (!win.isDestroyed()) {
+    let shouldShow = true;
+    if (this.options.shouldShowManualLoginWindow) {
       try {
-        win.show();
+        shouldShow = this.options.shouldShowManualLoginWindow() === true;
       } catch {
-        // Window may be closing concurrently.
-      }
-      try {
-        win.focus();
-      } catch {
-        // Window may be closing concurrently.
+        shouldShow = true;
       }
     }
-    this.logWarn(formatAutoLoginLogMeta({ outcome }));
+    if (shouldShow) {
+      this.deferredManualLoginShow = false;
+      this.showAutoLoginWindow(win);
+    } else {
+      this.deferredManualLoginShow = true;
+    }
+    this.logWarn(
+      `${formatAutoLoginLogMeta({ outcome })}${shouldShow ? '' : ' deferred=true'}`,
+    );
   }
 
   private abandonAutoLoginWindow(
@@ -2210,7 +2422,10 @@ export class AuthManager {
 
   private destroyAutoLoginWindow(win: BrowserWindow | null): void {
     this.clearManualRelayListener();
-    if (this.autoLoginWindow === win) this.autoLoginWindow = null;
+    if (this.autoLoginWindow === win) {
+      this.autoLoginWindow = null;
+      this.deferredManualLoginShow = false;
+    }
     if (!win) return;
     try {
       if (!win.isDestroyed()) win.destroy();
@@ -2438,6 +2653,9 @@ export class AuthManager {
     }
     this.autoLoginBlocked = false;
     this.autoLoginCooldownUntil = 0;
+    if (this.deferredManualLoginShow && this.autoLoginWindow) {
+      this.destroyAutoLoginWindow(this.autoLoginWindow);
+    }
     try {
       await this.options.cookies.flushStore();
     } catch (error) {

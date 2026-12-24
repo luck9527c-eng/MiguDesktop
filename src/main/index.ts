@@ -56,7 +56,7 @@ import {
 } from '../shared/security-policy';
 import { AuthManager, CLEAR_PAC_MTOKEN_URL_PATTERN } from './auth-manager';
 import { createAuthLoginWindow } from './auth-login-window';
-import { ConfigStore } from './config-store';
+import { ConfigStore, sanitizeSettings } from './config-store';
 import {
   AUTH_CREDENTIALS_FILE_NAME,
   CredentialStore,
@@ -168,10 +168,12 @@ async function bootstrap(): Promise<void> {
     if (window.title) {
       window.setMenu(null);
     }
-    // Windows shutdown/logoff can arrive as a close query or as the final
-    // session-end signal. Mark quitting immediately so close handlers never
-    // preventDefault and block shutdown, and flush pending window positions.
-    window.on('query-session-end', handleSessionShutdown);
+    // Windows shutdown/logoff can arrive first as a close query that the user
+    // may still cancel (`query-session-end`), and later as the final
+    // `session-end`. Only flush pending state on `query-session-end`, reserving
+    // full teardown (`quitting = true`, disposing tray/shortcuts/auth) for
+    // `session-end`, `before-quit`, and `will-quit`.
+    window.on('query-session-end', handleQuerySessionEnd);
     window.on('session-end', handleSessionShutdown);
   });
 
@@ -215,15 +217,9 @@ async function bootstrap(): Promise<void> {
   let updaterManager!: UpdaterManager;
   let startupManager!: StartupManager;
   let authManager: AuthManager | null = null;
-  let authFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let shutdownPrepared = false;
 
-  function handleSessionShutdown(): void {
-    prepareForShutdown();
-  }
-
-  function prepareForShutdown(): void {
-    quitting = true;
+  function flushPendingState(): void {
     try {
       mainWindowController?.flushPendingBounds();
     } catch {
@@ -239,21 +235,30 @@ async function bootstrap(): Promise<void> {
     } catch {
       // Ignore position flush failures during shutdown.
     }
-    if (shutdownPrepared) return;
-    shutdownPrepared = true;
-    if (authFallbackTimer !== null) {
-      clearTimeout(authFallbackTimer);
-      authFallbackTimer = null;
-    }
-    try {
-      authManager?.dispose();
-    } catch {
-      // Ignore auth manager disposal failures during shutdown.
-    }
     try {
       void appSession.cookies.flushStore().catch(() => undefined);
     } catch {
       // Ignore cookie flush failures during shutdown.
+    }
+  }
+
+  function handleQuerySessionEnd(): void {
+    flushPendingState();
+  }
+
+  function handleSessionShutdown(): void {
+    prepareForShutdown();
+  }
+
+  function prepareForShutdown(): void {
+    quitting = true;
+    flushPendingState();
+    if (shutdownPrepared) return;
+    shutdownPrepared = true;
+    try {
+      authManager?.dispose();
+    } catch {
+      // Ignore auth manager disposal failures during shutdown.
     }
     try {
       shortcutManager?.dispose();
@@ -281,7 +286,7 @@ async function bootstrap(): Promise<void> {
       settings = configStore.set(next);
     } catch (error) {
       console.error('[MiguDesktop] Failed to persist settings:', error);
-      settings = next;
+      settings = sanitizeSettings(next);
     }
     settingsWindowController?.send(
       IPC.EventSettingsChanged,
@@ -418,7 +423,10 @@ async function bootstrap(): Promise<void> {
       );
     }
     if (typeof patch.accentColor === 'string') {
-      nextLyrics.accentColor = patch.accentColor.trim();
+      const normalizedAccent = patch.accentColor.trim().toUpperCase();
+      if (/^#[0-9A-F]{6}$/.test(normalizedAccent)) {
+        nextLyrics.accentColor = normalizedAccent;
+      }
     }
     if (allowPosition) {
       if (patch.position === null) {
@@ -481,9 +489,11 @@ async function bootstrap(): Promise<void> {
         let currentUrl = normalizedUrl;
         let response: Response | null = null;
         for (let redirectCount = 0; ; redirectCount += 1) {
-          const candidate = await fetch(currentUrl, {
+          const candidate = await appSession.fetch(currentUrl, {
+            method: 'GET',
             signal: controller.signal,
             redirect: 'manual',
+            credentials: 'omit',
             headers: { Accept: 'text/plain, */*' },
           });
           if ([301, 302, 303, 307, 308].includes(candidate.status)) {
@@ -639,6 +649,7 @@ async function bootstrap(): Promise<void> {
         })
         .catch((error: unknown) => {
           if (requestId !== lyricsRequestSeq) return;
+          lastBridgeLyricsKey = '';
           if (lyricsState.trackKey !== trackKey || lyricsState.lrcUrl !== lrcUrl) {
             return;
           }
@@ -813,7 +824,6 @@ async function bootstrap(): Promise<void> {
     preloadPath: path.join(preloadDir, 'settings-preload.js'),
     htmlPath: path.join(rendererDir, 'settings', 'index.html'),
     assetsDir,
-    isQuitting: () => quitting,
     onHidden: () => {
       if (shortcutManager.isSuspended()) {
         shortcutManager.resume();
@@ -852,12 +862,16 @@ async function bootstrap(): Promise<void> {
   updaterManager = new UpdaterManager({
     currentVersion: app.getVersion(),
     isPackaged: app.isPackaged,
+    fetch: (url, init) => appSession.fetch(url, init),
     onStateChanged: (state) => {
       settingsWindowController.send(IPC.EventUpdaterState, state);
     },
     openExternal: (url) => shell.openExternal(url),
     onBeforeInstall: () => {
       quitting = true;
+    },
+    onInstallFailed: () => {
+      quitting = false;
     },
   });
 
@@ -918,8 +932,12 @@ async function bootstrap(): Promise<void> {
       persistSettings({ ...settings, autoCheckUpdates: enabled === true }),
     setLaunchAtStartup: async (enabled): Promise<StartupResult> => {
       const value = enabled === true;
-      settings = persistSettings({ ...settings, launchAtStartup: value });
       const result = startupManager.setEnabled(value);
+      if (!result.supported || result.applied) {
+        settings = persistSettings({ ...settings, launchAtStartup: value });
+      } else {
+        trayManager.refresh(true);
+      }
       return { ...result, settings: cloneSettings(settings) };
     },
     applyBoundsSize: async (width, height) => {
@@ -1117,31 +1135,33 @@ async function bootstrap(): Promise<void> {
   registerIpcHandlers(runtime, updaterManager);
 
   const authLogPath = path.join(app.getPath('userData'), 'auth.log');
+  let authLogChain: Promise<void> = Promise.resolve();
   const writeAuthLog = (level: 'INFO' | 'WARN', message: string): void => {
-    try {
-      let existingSize = 0;
-      try {
-        existingSize = fs.statSync(authLogPath).size;
-      } catch {
-        existingSize = 0;
-      }
-      if (existingSize > 128 * 1024) {
-        const rawTail = fs.readFileSync(authLogPath).subarray(-64 * 1024);
-        const firstNewline = rawTail.indexOf(0x0a);
-        const tail =
-          firstNewline !== -1 && firstNewline + 1 < rawTail.length
-            ? rawTail.subarray(firstNewline + 1)
-            : rawTail;
-        fs.writeFileSync(authLogPath, tail);
-      }
-      fs.appendFileSync(
-        authLogPath,
-        `${new Date().toISOString()} [${level}] ${message}\n`,
-        'utf8',
-      );
-    } catch {
-      // File logging must never break auth handling.
-    }
+    const line = `${new Date().toISOString()} [${level}] ${message}\n`;
+    authLogChain = authLogChain
+      .then(async () => {
+        let existingSize = 0;
+        try {
+          existingSize = (await fs.promises.stat(authLogPath)).size;
+        } catch {
+          existingSize = 0;
+        }
+        if (existingSize > 128 * 1024) {
+          const rawTail = (await fs.promises.readFile(authLogPath)).subarray(
+            -64 * 1024,
+          );
+          const firstNewline = rawTail.indexOf(0x0a);
+          const tail =
+            firstNewline !== -1 && firstNewline + 1 < rawTail.length
+              ? rawTail.subarray(firstNewline + 1)
+              : rawTail;
+          await fs.promises.writeFile(authLogPath, tail);
+        }
+        await fs.promises.appendFile(authLogPath, line, 'utf8');
+      })
+      .catch(() => {
+        // File logging must never break auth handling.
+      });
   };
 
   authManager = new AuthManager({
@@ -1151,6 +1171,8 @@ async function bootstrap(): Promise<void> {
     getMainWindowWebContents: () =>
       mainWindowController ? mainWindowController.getWebContents() : null,
     reloadMainWindow: () => mainWindowController?.reload(),
+    shouldShowManualLoginWindow: () =>
+      mainWindowController ? mainWindowController.isPresentedToUser() : true,
     createLoginWindow: (options) =>
       createAuthLoginWindow({
         show: options.show,
@@ -1211,20 +1233,14 @@ async function bootstrap(): Promise<void> {
     onAttachAuthWebContents: (webContents) => {
       authManager?.attachLoginFrameObservers(webContents);
     },
+    onMainWindowShown: () => {
+      authManager?.notifyMainWindowShown();
+    },
   });
 
-  const startAuthMaintenance = (): void => {
-    if (authFallbackTimer !== null) {
-      clearTimeout(authFallbackTimer);
-      authFallbackTimer = null;
-    }
-    authManager?.start();
-  };
-  mainWindowController
-    .getWebContents()
-    .once('did-finish-load', startAuthMaintenance);
-  authFallbackTimer = setTimeout(startAuthMaintenance, 15_000);
-  authFallbackTimer.unref?.();
+  // Start startup auth check immediately in parallel with loading the main
+  // window instead of waiting for did-finish-load + a fixed delay.
+  authManager.start();
 
   app.on('before-quit', () => {
     prepareForShutdown();

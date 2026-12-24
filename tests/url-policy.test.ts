@@ -109,6 +109,13 @@ describe('classifyUrl', () => {
       'https://music.migu.cn/v5/?from=x#/download/client',
       'https://music.migu.cn/v5/download/client',
       'https://music.migu.cn/v5/download/client/pc',
+      'https://music.migu.cn/v5/#//download/client',
+      'https://music.migu.cn/v5/#/v5/download/client',
+      'https://music.migu.cn/v5/#/v5/download/client/pc',
+      'https://music.migu.cn/v5/#///v5//download//client',
+      'https://music.migu.cn/v5//download/client',
+      'https://music.migu.cn/v5///download//client/',
+      'https://music.migu.cn/v5/%2fdownload/client',
     ];
     for (const url of excluded) {
       expect(classifyUrl(url), url).toMatchObject({
@@ -200,6 +207,31 @@ describe('classifyUrl', () => {
     expect(classifyUrl('https://migu.cn.evil.com/').kind).toBe('external');
     expect(classifyUrl('https://passport.migu.cn.attacker.test/').kind).toBe(
       'external',
+    );
+  });
+
+  it('rejects credentials, non-default ports, and non-HTTPS auth URLs from internal/auth classification', () => {
+    const downgraded = [
+      'https://user:pass@music.migu.cn/v5/',
+      'https://user@music.migu.cn/v5/',
+      'https://music.migu.cn:8443/v5/',
+      'http://music.migu.cn:8080/v5/',
+      'http://passport.migu.cn/login?source=music',
+      'http://open.weixin.qq.com/connect/qrconnect?appid=x',
+      'https://user:pass@passport.migu.cn/login',
+      'https://passport.migu.cn:8443/login',
+    ];
+    for (const url of downgraded) {
+      expect(classifyUrl(url), url).toMatchObject({
+        kind: 'external',
+        action: 'open-external',
+      });
+    }
+    expect(classifyUrl('https://passport.migu.cn:443/login').kind).toBe(
+      'auth-popup',
+    );
+    expect(classifyUrl('https://music.migu.cn:443/v5/').kind).toBe(
+      'migu-internal',
     );
   });
 

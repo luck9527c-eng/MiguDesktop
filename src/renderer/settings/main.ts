@@ -6,7 +6,7 @@ import {
   getAudioQualityMeta,
   sanitizeAudioQuality,
 } from '../../shared/audio-quality';
-import type { SettingsApi } from '../../shared/ipc';
+import type { SettingsApi, Unsubscribe } from '../../shared/ipc';
 import type {
   AppInfo,
   AudioQuality,
@@ -20,7 +20,9 @@ import type {
 } from '../../shared/types';
 import {
   formatAcceleratorForDisplay,
+  isSystemManagedMediaAccelerator,
   keyboardEventToAccelerator,
+  validateAccelerator,
 } from '../../main/shortcut-manager';
 import { renderUpdateNotesInto } from './update-notes';
 
@@ -136,12 +138,25 @@ let updaterState: UpdateState | null = null;
 let recordingAction: ShortcutAction | null = null;
 let dismissedVersion: string | null = null;
 let modalOpen = false;
+let clearingWebData = false;
+let updatingWindowSize = false;
+let draggingLyricsFontSize = false;
+let lastRenderedNotes = '';
 let initialized = false;
 let toastTimer: number | null = null;
 
 let pendingSettings: Settings | null = null;
 let pendingShortcutStatuses: ShortcutStatusMap | null = null;
 let pendingUpdaterState: UpdateState | null = null;
+
+interface ShortcutRowElements {
+  input: HTMLButtonElement;
+  accelText: HTMLSpanElement;
+  badge: HTMLSpanElement;
+}
+
+const shortcutRows = new Map<ShortcutAction, ShortcutRowElements>();
+const unsubscribers: Unsubscribe[] = [];
 
 function errorText(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -164,10 +179,13 @@ function showSizeMessage(text: string, kind: 'error' | 'success' | null): void {
   if (!text) {
     sizeMessage.hidden = true;
     sizeMessage.textContent = '';
+    sizeMessage.className = 'inline-message';
     return;
   }
   sizeMessage.hidden = false;
-  sizeMessage.className = `inline-message${kind === 'success' ? ' success' : ''}`;
+  const modifier =
+    kind === 'success' ? ' success' : kind === 'error' ? ' error' : '';
+  sizeMessage.className = `inline-message${modifier}`;
   sizeMessage.textContent = text;
 }
 
@@ -190,8 +208,6 @@ function renderSizeInputs(force: boolean): void {
   }
   boundsWidth.value = String(settings.bounds.width);
   boundsHeight.value = String(settings.bounds.height);
-  boundsWidth.max = String(Math.max(900, 3840));
-  boundsHeight.max = String(Math.max(600, 2160));
 }
 
 function renderGeneral(forceSizeInputs = false): void {
@@ -223,8 +239,10 @@ function renderLyrics(): void {
   for (const radio of lyricsModeRadios) {
     radio.checked = radio.value === lyrics.mode;
   }
-  lyricsFontSize.value = String(lyrics.fontSize);
-  lyricsFontSizeValue.textContent = `${lyrics.fontSize}px`;
+  if (!draggingLyricsFontSize && document.activeElement !== lyricsFontSize) {
+    lyricsFontSize.value = String(lyrics.fontSize);
+    lyricsFontSizeValue.textContent = `${lyrics.fontSize}px`;
+  }
   for (const swatch of lyricsColorSwatches) {
     const selected =
       (swatch.dataset.color ?? '').toUpperCase() ===
@@ -294,14 +312,11 @@ function shortcutBadge(
   return { text: '未生效', cls: 'error', title: '快捷键尚未注册' };
 }
 
-function renderShortcuts(): void {
-  if (!settings) return;
-  const currentSettings = settings;
+function ensureShortcutRows(): void {
+  if (shortcutRows.size > 0) return;
   const fragment = document.createDocumentFragment();
 
   for (const action of SHORTCUT_ACTIONS) {
-    const accelerator = currentSettings.shortcuts.bindings[action] ?? '';
-    const status = shortcutStatuses?.[action];
     const row = document.createElement('div');
     row.className = 'shortcut-row';
 
@@ -317,34 +332,72 @@ function renderShortcuts(): void {
     input.title = `点击录制「${SHORTCUT_LABELS[action]}」全局快捷键`;
     input.setAttribute('aria-label', `${SHORTCUT_LABELS[action]} 快捷键`);
 
-    const inputText = document.createElement('span');
-    inputText.className = 'accel-text';
-    if (recordingAction === action) {
-      input.classList.add('recording');
-      inputText.textContent = '请按下组合键…';
-    } else if (!accelerator.trim()) {
-      input.classList.add('placeholder');
-      inputText.textContent = '未设置（点击录制）';
-    } else {
-      inputText.textContent = formatAcceleratorForDisplay(accelerator);
-    }
-    input.append(inputText);
-    input.addEventListener('click', () => startRecording(action));
+    const accelText = document.createElement('span');
+    accelText.className = 'accel-text';
+    input.append(accelText);
 
-    const badgeInfo = shortcutBadge(action, accelerator, status, currentSettings);
     const badge = document.createElement('span');
-    badge.className = `status-badge ${badgeInfo.cls}`;
-    badge.textContent = badgeInfo.text;
-    if (badgeInfo.title) {
-      badge.title = badgeInfo.title;
-      badge.setAttribute('aria-label', badgeInfo.title);
-    }
+    badge.className = 'status-badge idle';
 
     row.append(label, input, badge);
     fragment.append(row);
+    shortcutRows.set(action, { input, accelText, badge });
   }
 
   shortcutList.replaceChildren(fragment);
+}
+
+function setRecordingHint(action: ShortcutAction, message: string): void {
+  const row = shortcutRows.get(action);
+  if (row) {
+    row.accelText.textContent = message;
+  }
+}
+
+function renderShortcuts(): void {
+  if (!settings) return;
+  ensureShortcutRows();
+  const currentSettings = settings;
+
+  for (const action of SHORTCUT_ACTIONS) {
+    const row = shortcutRows.get(action);
+    if (!row) continue;
+
+    const accelerator = currentSettings.shortcuts.bindings[action] ?? '';
+    const status = shortcutStatuses?.[action];
+    const isRecording = recordingAction === action;
+    const isEmpty = !accelerator.trim();
+
+    row.input.classList.toggle('recording', isRecording);
+    row.input.classList.toggle('placeholder', !isRecording && isEmpty);
+
+    const nextText = isRecording
+      ? '请按下组合键…'
+      : isEmpty
+        ? '未设置（点击录制）'
+        : formatAcceleratorForDisplay(accelerator);
+    if (row.accelText.textContent !== nextText) {
+      row.accelText.textContent = nextText;
+    }
+
+    const badgeInfo = shortcutBadge(action, accelerator, status, currentSettings);
+    const nextBadgeClass = `status-badge ${badgeInfo.cls}`;
+    if (row.badge.className !== nextBadgeClass) {
+      row.badge.className = nextBadgeClass;
+    }
+    if (row.badge.textContent !== badgeInfo.text) {
+      row.badge.textContent = badgeInfo.text;
+    }
+    if (badgeInfo.title) {
+      if (row.badge.title !== badgeInfo.title) {
+        row.badge.title = badgeInfo.title;
+        row.badge.setAttribute('aria-label', badgeInfo.title);
+      }
+    } else if (row.badge.hasAttribute('title')) {
+      row.badge.removeAttribute('title');
+      row.badge.removeAttribute('aria-label');
+    }
+  }
 
   const errors: string[] = [];
   if (currentSettings.shortcuts.enabled && shortcutStatuses) {
@@ -357,11 +410,16 @@ function renderShortcuts(): void {
     }
   }
   if (errors.length > 0) {
+    const errorMessage = `快捷键未生效 — ${errors.join('；')}`;
     shortcutError.hidden = false;
-    shortcutError.textContent = `快捷键未生效 — ${errors.join('；')}`;
+    if (shortcutError.textContent !== errorMessage) {
+      shortcutError.textContent = errorMessage;
+    }
   } else {
     shortcutError.hidden = true;
-    shortcutError.textContent = '';
+    if (shortcutError.textContent !== '') {
+      shortcutError.textContent = '';
+    }
   }
 }
 
@@ -376,16 +434,22 @@ function setSettings(
   }
 }
 
-function stopRecording(rerender = true): void {
-  if (recordingAction === null) return;
-  window.removeEventListener('keydown', onRecordingKeyDown, true);
-  recordingAction = null;
+function resumeGlobalShortcuts(): void {
   void api.setShortcutRecording(false).catch((error: unknown) => {
     console.warn(
       '[MiguDesktop Settings] Failed to resume global shortcuts:',
       errorText(error),
     );
   });
+}
+
+function stopRecording(rerender = true, resumeGlobal = true): void {
+  if (recordingAction === null) return;
+  window.removeEventListener('keydown', onRecordingKeyDown, true);
+  recordingAction = null;
+  if (resumeGlobal) {
+    resumeGlobalShortcuts();
+  }
   if (rerender) renderShortcuts();
 }
 
@@ -395,19 +459,19 @@ function startRecording(action: ShortcutAction): void {
     stopRecording(true);
     return;
   }
-  if (recordingAction !== null) stopRecording(false);
+  const alreadyRecording = recordingAction !== null;
+  if (alreadyRecording) stopRecording(false, false);
   recordingAction = action;
   renderShortcuts();
-  const button = shortcutList.querySelector<HTMLButtonElement>(
-    `button[data-action="${action}"]`,
-  );
-  button?.focus({ preventScroll: true });
-  void api.setShortcutRecording(true).catch((error: unknown) => {
-    console.warn(
-      '[MiguDesktop Settings] Failed to suspend global shortcuts:',
-      errorText(error),
-    );
-  });
+  shortcutRows.get(action)?.input.focus({ preventScroll: true });
+  if (!alreadyRecording) {
+    void api.setShortcutRecording(true).catch((error: unknown) => {
+      console.warn(
+        '[MiguDesktop Settings] Failed to suspend global shortcuts:',
+        errorText(error),
+      );
+    });
+  }
   window.addEventListener('keydown', onRecordingKeyDown, true);
 }
 
@@ -421,14 +485,22 @@ function onRecordingKeyDown(event: KeyboardEvent): void {
   event.preventDefault();
   event.stopPropagation();
 
-  if (event.key === 'Escape' || event.code === 'Escape') {
+  if (event.repeat) return;
+
+  const hasModifiers =
+    event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
+
+  if (!hasModifiers && (event.key === 'Escape' || event.code === 'Escape')) {
     stopRecording(true);
     return;
   }
 
-  if (event.key === 'Backspace') {
+  if (
+    !hasModifiers &&
+    (event.key === 'Backspace' || event.code === 'Backspace')
+  ) {
     const action = recordingAction;
-    stopRecording(true);
+    stopRecording(true, false);
     void applyShortcut(action, '');
     return;
   }
@@ -439,16 +511,30 @@ function onRecordingKeyDown(event: KeyboardEvent): void {
 
   const accelerator = keyboardEventToAccelerator(event);
   if (!accelerator) {
-    const hint = shortcutList.querySelector<HTMLElement>(
-      `button[data-action="${recordingAction}"] .accel-text`,
+    setRecordingHint(recordingAction, '不支持的按键，请重试…');
+    return;
+  }
+
+  const validation = validateAccelerator(accelerator);
+  if (!validation.valid) {
+    setRecordingHint(
+      recordingAction,
+      validation.error || '不支持的快捷键，请重试…',
     );
-    if (hint) hint.textContent = '不支持的按键，请重试…';
+    return;
+  }
+
+  if (isSystemManagedMediaAccelerator(validation.accelerator)) {
+    setRecordingHint(
+      recordingAction,
+      '媒体播放键由系统媒体控制接管，请改用其他组合键',
+    );
     return;
   }
 
   const action = recordingAction;
-  stopRecording(true);
-  void applyShortcut(action, accelerator);
+  stopRecording(true, false);
+  void applyShortcut(action, validation.accelerator);
 }
 
 async function applyShortcut(
@@ -477,7 +563,10 @@ async function applyShortcut(
       showToast(`${label} 快捷键已保存`);
     }
   } catch (error) {
-    if (recordingAction === null) renderShortcuts();
+    if (recordingAction === null) {
+      resumeGlobalShortcuts();
+      renderShortcuts();
+    }
     showToast(`保存快捷键失败：${errorText(error)}`);
   }
 }
@@ -501,7 +590,8 @@ async function handleShortcutsToggle(): Promise<void> {
 
 async function handleResetShortcuts(): Promise<void> {
   if (!settings) return;
-  stopRecording(false);
+  const wasRecording = recordingAction !== null;
+  if (wasRecording) stopRecording(false, false);
   resetShortcutsBtn.disabled = true;
   try {
     const result = await api.resetShortcuts();
@@ -509,6 +599,9 @@ async function handleResetShortcuts(): Promise<void> {
     setSettings(result.settings);
     showToast('已恢复默认快捷键');
   } catch (error) {
+    if (wasRecording && recordingAction === null) {
+      resumeGlobalShortcuts();
+    }
     renderShortcuts();
     showToast(`恢复默认快捷键失败：${errorText(error)}`);
   } finally {
@@ -597,13 +690,15 @@ function onAudioQualityRadioChange(radio: HTMLInputElement): void {
 }
 
 async function handleApplySize(): Promise<void> {
-  if (!settings) return;
+  if (!settings || updatingWindowSize) return;
   const widthText = boundsWidth.value.trim();
   const heightText = boundsHeight.value.trim();
   const width = widthText === '' ? Number.NaN : Number(widthText);
   const height = heightText === '' ? Number.NaN : Number(heightText);
 
+  updatingWindowSize = true;
   applySizeBtn.disabled = true;
+  resetSizeBtn.disabled = true;
   showSizeMessage('', null);
   try {
     const result = await api.applyWindowSize({ width, height });
@@ -623,12 +718,16 @@ async function handleApplySize(): Promise<void> {
     showToast(message);
     setSettings(settings, { forceSizeInputs: true });
   } finally {
+    updatingWindowSize = false;
     applySizeBtn.disabled = false;
+    resetSizeBtn.disabled = false;
   }
 }
 
 async function handleResetSize(): Promise<void> {
-  if (!settings) return;
+  if (!settings || updatingWindowSize) return;
+  updatingWindowSize = true;
+  applySizeBtn.disabled = true;
   resetSizeBtn.disabled = true;
   showSizeMessage('', null);
   try {
@@ -649,6 +748,8 @@ async function handleResetSize(): Promise<void> {
     showToast(message);
     setSettings(settings, { forceSizeInputs: true });
   } finally {
+    updatingWindowSize = false;
+    applySizeBtn.disabled = false;
     resetSizeBtn.disabled = false;
   }
 }
@@ -663,14 +764,16 @@ function setVersionLine(mainText: string, subText?: string): void {
 }
 
 function renderUpdateNotes(notes: string): void {
-  renderUpdateNotesInto(updateNotes, notes);
+  if (notes !== lastRenderedNotes) {
+    renderUpdateNotesInto(updateNotes, notes);
+    lastRenderedNotes = notes;
+  }
 }
 
 function resetUpdateDetails(): void {
   updateDetails.hidden = true;
   updateVersionLine.hidden = true;
   updateNotes.hidden = true;
-  updateNotes.replaceChildren();
   downloadProgress.hidden = true;
   updatePrimaryBtn.hidden = true;
   openReleaseBtn.hidden = true;
@@ -785,6 +888,9 @@ function renderUpdater(): void {
 }
 
 function handleUpdaterState(next: UpdateState): void {
+  if (next.status === 'checking') {
+    dismissedVersion = null;
+  }
   updaterState = next;
   renderUpdater();
 }
@@ -793,9 +899,11 @@ async function handleCheckUpdates(): Promise<void> {
   dismissedVersion = null;
   checkUpdateBtn.disabled = true;
   checkUpdateBtn.textContent = '检查中…';
+  let rendered = false;
   try {
     const state = await api.checkForUpdates();
     handleUpdaterState(state);
+    rendered = true;
     if (state.status === 'available') {
       showToast(`发现新版本 v${state.latestVersion ?? ''}`);
     } else if (state.status === 'not-available') {
@@ -807,6 +915,7 @@ async function handleCheckUpdates(): Promise<void> {
     const message = `检查更新失败：${errorText(error)}`;
     try {
       handleUpdaterState(await api.getUpdaterState());
+      rendered = true;
     } catch {
       const fallback: UpdateState = updaterState ?? {
         status: 'idle',
@@ -820,10 +929,13 @@ async function handleCheckUpdates(): Promise<void> {
         checkedAt: null,
       };
       handleUpdaterState({ ...fallback, status: 'error', errorMessage: message });
+      rendered = true;
     }
     showToast(message);
   } finally {
-    renderUpdater();
+    if (!rendered) {
+      renderUpdater();
+    }
   }
 }
 
@@ -831,6 +943,7 @@ async function handleUpdatePrimary(): Promise<void> {
   const state = updaterState;
   if (!state) return;
   updatePrimaryBtn.disabled = true;
+  let installing = false;
   try {
     if (state.status === 'available') {
       const next = await api.downloadUpdate();
@@ -841,7 +954,7 @@ async function handleUpdatePrimary(): Promise<void> {
         showToast('更新已下载，点击“重启并安装”完成更新');
       }
     } else if (state.status === 'downloaded') {
-      const installing = await api.installUpdate();
+      installing = await api.installUpdate();
       if (installing) {
         showToast('正在退出并安装更新…');
       } else {
@@ -851,7 +964,9 @@ async function handleUpdatePrimary(): Promise<void> {
   } catch (error) {
     showToast(`更新操作失败：${errorText(error)}`);
   } finally {
-    updatePrimaryBtn.disabled = false;
+    if (!installing) {
+      updatePrimaryBtn.disabled = false;
+    }
   }
 }
 
@@ -863,37 +978,59 @@ async function handleOpenRelease(): Promise<void> {
   }
 }
 
+function getClearModalFocusable(): HTMLElement[] {
+  return Array.from(
+    clearModalDialog.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+}
+
 function openClearModal(): void {
   modalOpen = true;
   clearModal.hidden = false;
+  clearCancelBtn.disabled = false;
   clearConfirmBtn.disabled = false;
   clearConfirmBtn.textContent = '确认清除';
   clearModalDialog.focus();
 }
 
-function closeClearModal(): void {
+function closeClearModal(force = false): void {
+  if (!modalOpen) return;
+  if (clearingWebData && !force) return;
   modalOpen = false;
   clearModal.hidden = true;
+  clearCancelBtn.disabled = false;
   clearConfirmBtn.disabled = false;
   clearConfirmBtn.textContent = '确认清除';
+  clearCacheBtn.focus();
 }
 
 async function handleConfirmClear(): Promise<void> {
+  if (clearingWebData) return;
+  clearingWebData = true;
+  clearCancelBtn.disabled = true;
   clearConfirmBtn.disabled = true;
   clearConfirmBtn.textContent = '正在清除…';
   clearCacheBtn.disabled = true;
   try {
     const result = await api.clearWebData();
-    closeClearModal();
+    clearingWebData = false;
+    clearCacheBtn.disabled = false;
+    closeClearModal(true);
     if (result.success) {
       showToast('已清除缓存与登录状态，正在重新加载官方页面');
     } else {
       showToast(`清除缓存失败：${result.error ?? '未知错误'}`);
     }
   } catch (error) {
-    closeClearModal();
+    clearingWebData = false;
+    clearCacheBtn.disabled = false;
+    closeClearModal(true);
     showToast(`清除缓存失败：${errorText(error)}`);
   } finally {
+    clearingWebData = false;
+    clearCancelBtn.disabled = false;
     clearConfirmBtn.disabled = false;
     clearConfirmBtn.textContent = '确认清除';
     clearCacheBtn.disabled = false;
@@ -932,11 +1069,22 @@ function bindEvents(): void {
   shortcutsSwitch.addEventListener('change', () => {
     void handleShortcutsToggle();
   });
+  shortcutList.addEventListener('click', (event: MouseEvent) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest<HTMLButtonElement>(
+      'button.accelerator-input[data-action]',
+    );
+    const action = button?.dataset.action as ShortcutAction | undefined;
+    if (!action || !shortcutRows.has(action)) return;
+    startRecording(action);
+  });
   resetShortcutsBtn.addEventListener('click', () => {
     void handleResetShortcuts();
   });
 
   lyricsVisibleSwitch.addEventListener('change', () => {
+    if (!settings) return;
     const visible = lyricsVisibleSwitch.checked;
     void updateLyrics(
       { visible },
@@ -944,6 +1092,7 @@ function bindEvents(): void {
     );
   });
   lyricsLockedSwitch.addEventListener('change', () => {
+    if (!settings) return;
     const locked = lyricsLockedSwitch.checked;
     void updateLyrics(
       { locked },
@@ -952,7 +1101,7 @@ function bindEvents(): void {
   });
   for (const radio of lyricsSurfaceRadios) {
     radio.addEventListener('change', () => {
-      if (!radio.checked) return;
+      if (!settings || !radio.checked) return;
       const surface = radio.value === 'taskbar' ? 'taskbar' : 'floating';
       void updateLyrics(
         { surface, visible: true },
@@ -962,23 +1111,36 @@ function bindEvents(): void {
   }
   for (const radio of taskbarAlignRadios) {
     radio.addEventListener('change', () => {
-      if (!radio.checked) return;
+      if (!settings || !radio.checked) return;
       const taskbarAlign = radio.value === 'right' ? 'right' : 'left';
       void updateLyrics({ taskbarAlign, taskbarOffsetX: null });
     });
   }
   resetTaskbarPosBtn.addEventListener('click', () => {
+    if (!settings) return;
     void updateLyrics({ taskbarOffsetX: null }, '已重置任务栏歌词位置');
   });
   for (const radio of lyricsModeRadios) {
     radio.addEventListener('change', () => {
-      if (!radio.checked) return;
+      if (!settings || !radio.checked) return;
       void updateLyrics({
         mode: radio.value === 'single' ? 'single' : 'double',
       });
     });
   }
+  lyricsFontSize.addEventListener('pointerdown', () => {
+    draggingLyricsFontSize = true;
+  });
+  const endLyricsFontSizeDrag = (): void => {
+    draggingLyricsFontSize = false;
+  };
+  lyricsFontSize.addEventListener('pointerup', endLyricsFontSizeDrag);
+  lyricsFontSize.addEventListener('pointercancel', endLyricsFontSizeDrag);
+  lyricsFontSize.addEventListener('blur', endLyricsFontSizeDrag);
+  window.addEventListener('pointerup', endLyricsFontSizeDrag);
+  window.addEventListener('pointercancel', endLyricsFontSizeDrag);
   lyricsFontSize.addEventListener('input', () => {
+    if (!settings) return;
     const value = Math.min(
       44,
       Math.max(20, Math.round(Number(lyricsFontSize.value) || 28)),
@@ -986,6 +1148,8 @@ function bindEvents(): void {
     lyricsFontSizeValue.textContent = `${value}px`;
   });
   lyricsFontSize.addEventListener('change', () => {
+    draggingLyricsFontSize = false;
+    if (!settings) return;
     const value = Math.min(
       44,
       Math.max(20, Math.round(Number(lyricsFontSize.value) || 28)),
@@ -994,6 +1158,7 @@ function bindEvents(): void {
   });
   for (const swatch of lyricsColorSwatches) {
     swatch.addEventListener('click', () => {
+      if (!settings) return;
       const color = (swatch.dataset.color ?? '').trim();
       if (!color) return;
       void updateLyrics({ accentColor: color });
@@ -1012,7 +1177,9 @@ function bindEvents(): void {
     input.addEventListener('keydown', (event: KeyboardEvent) => {
       if (event.key === 'Enter') {
         event.preventDefault();
-        void handleApplySize();
+        if (!updatingWindowSize) {
+          void handleApplySize();
+        }
       }
     });
   }
@@ -1066,36 +1233,76 @@ function bindEvents(): void {
   );
 
   window.addEventListener('keydown', (event: KeyboardEvent) => {
-    if (event.key === 'Escape' && modalOpen) {
+    if (!modalOpen) return;
+    if (event.key === 'Escape') {
       event.preventDefault();
       closeClearModal();
+      return;
+    }
+    if (event.key === 'Tab') {
+      const focusable = getClearModalFocusable();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        clearModalDialog.focus();
+        return;
+      }
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (
+          active === first ||
+          active === clearModalDialog ||
+          !clearModalDialog.contains(active)
+        ) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !clearModalDialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    window.removeEventListener('keydown', onRecordingKeyDown, true);
+    recordingAction = null;
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    while (unsubscribers.length > 0) {
+      unsubscribers.pop()?.();
     }
   });
 }
 
 async function init(): Promise<void> {
-  api.onSettingsChanged((next) => {
-    if (!initialized) {
-      pendingSettings = next;
-      return;
-    }
-    setSettings(next);
-  });
-  api.onShortcutStatuses((statuses) => {
-    if (!initialized) {
-      pendingShortcutStatuses = statuses;
-      return;
-    }
-    shortcutStatuses = statuses;
-    if (recordingAction === null) renderShortcuts();
-  });
-  api.onUpdaterState((state) => {
-    if (!initialized) {
-      pendingUpdaterState = state;
-      return;
-    }
-    handleUpdaterState(state);
-  });
+  unsubscribers.push(
+    api.onSettingsChanged((next) => {
+      if (!initialized) {
+        pendingSettings = next;
+        return;
+      }
+      setSettings(next);
+    }),
+    api.onShortcutStatuses((statuses) => {
+      if (!initialized) {
+        pendingShortcutStatuses = statuses;
+        return;
+      }
+      shortcutStatuses = statuses;
+      if (recordingAction === null) renderShortcuts();
+    }),
+    api.onUpdaterState((state) => {
+      if (!initialized) {
+        pendingUpdaterState = state;
+        return;
+      }
+      handleUpdaterState(state);
+    }),
+  );
 
   const [info, initialSettings, initialStatuses, initialUpdater] =
     await Promise.all([

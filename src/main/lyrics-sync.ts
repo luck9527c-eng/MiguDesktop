@@ -189,7 +189,7 @@ export function planLyricsWindowSync(
   return {
     skip: false,
     updateSyncedSettings: true,
-    setLocked: true,
+    setLocked: diff.initial || diff.lockedChanged,
     sendSettings: true,
     layoutAction,
     resendLyricsState,

@@ -79,7 +79,7 @@ export function isMiguAuthRelayUrl(rawUrl: string): boolean {
   }
 }
 
-function isDownloadClientRoute(rawRoute: string): boolean {
+function isDownloadClientRoute(rawRoute: string, allowV5Prefix = false): boolean {
   let route = rawRoute.trim();
   if (!route) return false;
   try {
@@ -90,11 +90,27 @@ function isDownloadClientRoute(rawRoute: string): boolean {
   const cutoff = route.search(/[?#]/);
   if (cutoff !== -1) route = route.slice(0, cutoff);
   if (!route.startsWith('/')) route = `/${route}`;
-  const normalized = route.toLowerCase().replace(/\/+$/, '');
+  let normalized = route
+    .replace(/\/+/g, '/')
+    .toLowerCase()
+    .replace(/\/+$/, '');
+  if (allowV5Prefix) {
+    if (normalized === '/v5') {
+      normalized = '';
+    } else if (normalized.startsWith('/v5/')) {
+      normalized = normalized.slice(3);
+    }
+  }
   return (
     normalized === DOWNLOAD_CLIENT_ROUTE ||
     normalized.startsWith(`${DOWNLOAD_CLIENT_ROUTE}/`)
   );
+}
+
+function isAllowedAuthPopupUrl(parsed: URL, hostname: string): boolean {
+  if (parsed.protocol.toLowerCase() !== 'https:') return false;
+  if (parsed.username || parsed.password || parsed.port !== '') return false;
+  return isAuthPopupHost(hostname);
 }
 
 /**
@@ -103,6 +119,7 @@ function isDownloadClientRoute(rawRoute: string): boolean {
  * standalone pages and must open in the system browser instead.
  */
 function isAllowedV5SpaUrl(parsed: URL): boolean {
+  if (parsed.username || parsed.password || parsed.port !== '') return false;
   if (normalizeHostname(parsed.hostname) !== MIGU_V5_HOST) return false;
 
   const pathname = parsed.pathname;
@@ -123,7 +140,10 @@ function isAllowedV5SpaUrl(parsed: URL): boolean {
   } catch {
     // Keep the raw pathname when percent escapes are malformed.
   }
-  const normalizedPath = decodedPath.toLowerCase().replace(/\/+$/, '');
+  const normalizedPath = decodedPath
+    .replace(/\/+/g, '/')
+    .toLowerCase()
+    .replace(/\/+$/, '');
   if (
     normalizedPath === `/v5${DOWNLOAD_CLIENT_ROUTE}` ||
     normalizedPath.startsWith(`/v5${DOWNLOAD_CLIENT_ROUTE}/`)
@@ -134,7 +154,7 @@ function isAllowedV5SpaUrl(parsed: URL): boolean {
     const hashRoute = parsed.hash.startsWith('#')
       ? parsed.hash.slice(1)
       : parsed.hash;
-    if (hashRoute && isDownloadClientRoute(hashRoute)) return false;
+    if (hashRoute && isDownloadClientRoute(hashRoute, true)) return false;
   }
 
   return true;
@@ -189,7 +209,7 @@ export function classifyUrl(rawUrl: string, baseUrl: string = HOME_URL): UrlDeci
   }
 
   let kind: UrlKind;
-  if (isAuthPopupHost(hostname)) {
+  if (isAllowedAuthPopupUrl(parsed, hostname)) {
     kind = 'auth-popup';
   } else if (isAllowedV5SpaUrl(parsed)) {
     kind = 'migu-internal';

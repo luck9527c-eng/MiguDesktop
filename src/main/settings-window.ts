@@ -10,7 +10,6 @@ export interface SettingsWindowOptions {
   preloadPath: string;
   htmlPath: string;
   assetsDir: string;
-  isQuitting: () => boolean;
   onHidden?: () => void;
 }
 
@@ -98,8 +97,8 @@ export class SettingsWindowController {
         this.win = null;
         this.loaded = false;
         this.pendingShow = false;
+        this.notifyHiddenOnce();
       }
-      this.notifyHiddenOnce();
     });
 
     void win.loadFile(this.options.htmlPath).catch((error: unknown) => {
@@ -111,6 +110,7 @@ export class SettingsWindowController {
   private reveal(win: BrowserWindow): void {
     if (win.isDestroyed()) return;
     this.pendingShow = false;
+    if (win.isMinimized()) win.restore();
     win.center();
     win.show();
     win.focus();
@@ -119,6 +119,7 @@ export class SettingsWindowController {
   show(): void {
     const win = this.ensureWindow();
     if (this.loaded && win.isVisible()) {
+      if (win.isMinimized()) win.restore();
       win.focus();
       return;
     }
@@ -129,15 +130,24 @@ export class SettingsWindowController {
   hide(): void {
     this.pendingShow = false;
     const win = this.win;
-    if (win && !win.isDestroyed()) {
-      try {
-        win.destroy();
-        return;
-      } catch {
-        if (this.win === win) {
-          this.win = null;
-          this.loaded = false;
+    if (win) {
+      this.win = null;
+      this.loaded = false;
+      if (!win.isDestroyed()) {
+        try {
+          win.hide();
+        } catch {
+          // Ignore hide races before deferred destroy.
         }
+        setImmediate(() => {
+          if (!win.isDestroyed()) {
+            try {
+              win.destroy();
+            } catch {
+              // Ignore destruction races.
+            }
+          }
+        });
       }
     }
     this.notifyHiddenOnce();
@@ -151,7 +161,10 @@ export class SettingsWindowController {
 
   isVisible(): boolean {
     return (
-      this.win !== null && !this.win.isDestroyed() && this.win.isVisible()
+      this.win !== null &&
+      !this.win.isDestroyed() &&
+      this.win.isVisible() &&
+      !this.win.isMinimized()
     );
   }
 

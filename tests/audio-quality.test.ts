@@ -308,6 +308,11 @@ describe('listen request rewriting', () => {
         `${baseUrl}&lowerQualityContentId=existing`,
       ),
     ).toBe(`${baseUrl}&lowerQualityContentId=existing`);
+    expect(
+      ensureListenFallbackContentId(
+        `${baseUrl}&lowerQualityContentId=&extra=1`,
+      ),
+    ).toBe(`${baseUrl}&lowerQualityContentId=600930000008780064&extra=1`);
     expect(ensureListenFallbackContentId('/strategy/pc/listen/v2.0?scene=')).toBe(
       '/strategy/pc/listen/v2.0?scene=',
     );
@@ -340,6 +345,9 @@ describe('listen request rewriting', () => {
     expect(
       rewriteListenRequestBody('contentId=1&toneFlag=PQ&scene=', 'ZQ24'),
     ).toBe('contentId=1&toneFlag=ZQ24&scene=');
+    expect(
+      rewriteListenRequestBody('  toneFlag=PQ&contentId=1  ', 'HQ'),
+    ).toBe('toneFlag=HQ&contentId=1');
     expect(rewriteListenRequestBody('contentId=1', 'HQ')).toBe(
       'contentId=1&toneFlag=HQ',
     );
@@ -383,6 +391,49 @@ describe('inferActualQualityFromMediaUrl', () => {
     expect(
       inferActualQualityFromMediaUrl('https://cdn.example.com/audio/track.mp3'),
     ).toBeNull();
+    expect(
+      inferActualQualityFromMediaUrl('https://cdn.example.com/audio/master.m3u8'),
+    ).toBeNull();
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://cdn.example.com/audio/song_remastered.mp3',
+      ),
+    ).toBeNull();
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://hq.cdn.example.com/audio/track.mp3?sig=ab_sq_cd',
+      ),
+    ).toBeNull();
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://cdn.example.com/audio/myhiresong.mp3',
+      ),
+    ).toBeNull();
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://cdn.example.com/public/sq/MP3_128_16_Stero/song.mp3',
+      ),
+    ).toBe('PQ');
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://cdn.example.com/public/pq/MP3_320_16_Stero/song.mp3',
+      ),
+    ).toBe('HQ');
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://cdn.example.com/public/hq/song.flac',
+      ),
+    ).toBe('SQ');
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://cdn.example.com/stream?toneFlag=HQ',
+      ),
+    ).toBe('HQ');
+    expect(
+      inferActualQualityFromMediaUrl(
+        'https://cdn.example.com/song.flac?formatType=ZQ24',
+      ),
+    ).toBe('ZQ24');
     expect(inferActualQualityFromMediaUrl('')).toBeNull();
     expect(inferActualQualityFromMediaUrl(undefined as never)).toBeNull();
   });

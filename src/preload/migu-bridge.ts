@@ -18,7 +18,6 @@ import {
 import {
   AUDIO_TITLE_CACHE_LIMIT,
   BoundedCache,
-  BoundedSet,
   CATALOG_CACHE_LIMIT,
   LYRICS_RAW_CACHE_LIMIT,
 } from '../shared/bounded-cache';
@@ -98,7 +97,15 @@ function installMainWorldBridge(token: string): void {
   const bridgeHost = String(location.hostname || '')
     .toLowerCase()
     .replace(/\.+$/, '');
-  if (bridgeHost !== 'music.migu.cn') return;
+  if (
+    window !== window.top ||
+    location.protocol !== 'https:' ||
+    location.port !== '' ||
+    bridgeHost !== 'music.migu.cn'
+  ) {
+    return;
+  }
+  const bridgeOrigin = location.origin;
   if (page.__miguDesktopBridgeInstalled === true) return;
   try {
     Object.defineProperty(page, '__miguDesktopBridgeInstalled', {
@@ -113,6 +120,7 @@ function installMainWorldBridge(token: string): void {
 
   const MAX_MEDIA_REFS = 64;
   const MAX_CATALOG_CACHE = 500;
+  const MAX_LYRICS_RAW_CACHE = 40;
   const MAX_NETWORK_INSPECT_BYTES = 1.5 * 1024 * 1024;
   const MAX_LYRICS_RAW_BYTES_LOCAL = 200 * 1024;
   const mediaRefs: WeakRef<HTMLMediaElement>[] = [];
@@ -155,8 +163,6 @@ function installMainWorldBridge(token: string): void {
   let preferredAudioQuality: ToneFlag = 'PQ';
   const TONE_ORDER: ToneFlag[] = ['ZQ24', 'SQ', 'HQ', 'PQ'];
   const audioFormatsByContentId = new Map<string, ToneFlag[]>();
-  const audioFormatsBySongId = new Map<string, ToneFlag[]>();
-  const audioFormatsByTrack = new Map<string, ToneFlag[]>();
 
   const MEDIA_EVENTS = [
     'play',
@@ -190,7 +196,7 @@ function installMainWorldBridge(token: string): void {
     try {
       window.postMessage(
         { __miguDesktopBridge: true, token, type, payload },
-        '*',
+        bridgeOrigin,
       );
     } catch {
       // Page navigated away or window is closing.
@@ -451,11 +457,6 @@ function installMainWorldBridge(token: string): void {
     return out;
   };
 
-  const audioTrackKey = (title: string, artist: string): string =>
-    `${title.toLowerCase().replace(/\s+/g, '')}\u0001${artist
-      .toLowerCase()
-      .replace(/\s+/g, '')}`;
-
   const cacheAudioCatalogFromPayload = (
     payload: unknown,
   ): Array<{
@@ -501,14 +502,6 @@ function installMainWorldBridge(token: string): void {
         if (!artist) artist = readArtist(record);
         if (contentId) {
           setBoundedMap(audioFormatsByContentId, contentId, qualities);
-        }
-        if (songId) setBoundedMap(audioFormatsBySongId, songId, qualities);
-        if (title) {
-          setBoundedMap(
-            audioFormatsByTrack,
-            audioTrackKey(title, artist),
-            qualities,
-          );
         }
         songs.push({ songId, contentId, title, artist, formats });
         return;
@@ -588,17 +581,31 @@ function installMainWorldBridge(token: string): void {
     const query = withoutHash.slice(queryIndex + 1);
     const segments = query ? query.split('&') : [];
     let contentId = '';
-    let hasFallback = false;
-    for (const segment of segments) {
+    let emptyFallbackIndex = -1;
+    let hasNonEmptyFallback = false;
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i]!;
       const eq = segment.indexOf('=');
       const key = decodeQueryPart(eq >= 0 ? segment.slice(0, eq) : segment, true);
-      if (key === 'lowerQualityContentId') hasFallback = true;
+      if (key === 'lowerQualityContentId') {
+        const value = decodeQueryPart(eq >= 0 ? segment.slice(eq + 1) : '', true).trim();
+        if (value) {
+          hasNonEmptyFallback = true;
+        } else if (emptyFallbackIndex === -1) {
+          emptyFallbackIndex = i;
+        }
+      }
       if (key === 'contentId') {
         contentId = decodeQueryPart(eq >= 0 ? segment.slice(eq + 1) : '', true);
       }
     }
-    if (hasFallback || !contentId) return rawUrl;
-    segments.push(`lowerQualityContentId=${encodeURIComponent(contentId)}`);
+    if (hasNonEmptyFallback || !contentId) return rawUrl;
+    const fallbackSegment = `lowerQualityContentId=${encodeURIComponent(contentId)}`;
+    if (emptyFallbackIndex >= 0) {
+      segments[emptyFallbackIndex] = fallbackSegment;
+    } else {
+      segments.push(fallbackSegment);
+    }
     return `${base}?${segments.join('&')}${hash}`;
   };
 
@@ -639,7 +646,7 @@ function installMainWorldBridge(token: string): void {
       return body;
     }
     if (/^[A-Za-z0-9_%+.-]+=[^&]*(?:&[A-Za-z0-9_%+.-]+=[^&]*)*$/.test(trimmed)) {
-      const segments = body.split('&');
+      const segments = trimmed.split('&');
       let replaced = false;
       const next = segments.map((segment) => {
         const eq = segment.indexOf('=');
@@ -664,11 +671,7 @@ function installMainWorldBridge(token: string): void {
         const parsed = JSON.parse(body);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const record = parsed as Record<string, unknown>;
-          if (
-            record.lowerQualityContentId === undefined ||
-            record.lowerQualityContentId === null ||
-            record.lowerQualityContentId === ''
-          ) {
+          if (!scalarText(record.lowerQualityContentId)) {
             const contentId = scalarText(record.contentId);
             if (contentId) {
               record.lowerQualityContentId = contentId;
@@ -682,19 +685,33 @@ function installMainWorldBridge(token: string): void {
       return body;
     }
     if (/^[A-Za-z0-9_%+.-]+=[^&]*(?:&[A-Za-z0-9_%+.-]+=[^&]*)*$/.test(trimmed)) {
-      const segments = body.split('&');
+      const segments = trimmed.split('&');
       let contentId = '';
-      let hasFallback = false;
-      for (const segment of segments) {
+      let emptyFallbackIndex = -1;
+      let hasNonEmptyFallback = false;
+      for (let i = 0; i < segments.length; i += 1) {
+        const segment = segments[i]!;
         const eq = segment.indexOf('=');
         const key = decodeQueryPart(eq >= 0 ? segment.slice(0, eq) : segment, true);
-        if (key === 'lowerQualityContentId') hasFallback = true;
+        if (key === 'lowerQualityContentId') {
+          const value = decodeQueryPart(eq >= 0 ? segment.slice(eq + 1) : '', true).trim();
+          if (value) {
+            hasNonEmptyFallback = true;
+          } else if (emptyFallbackIndex === -1) {
+            emptyFallbackIndex = i;
+          }
+        }
         if (key === 'contentId') {
           contentId = decodeQueryPart(eq >= 0 ? segment.slice(eq + 1) : '', true);
         }
       }
-      if (hasFallback || !contentId) return body;
-      segments.push(`lowerQualityContentId=${encodeURIComponent(contentId)}`);
+      if (hasNonEmptyFallback || !contentId) return body;
+      const fallbackSegment = `lowerQualityContentId=${encodeURIComponent(contentId)}`;
+      if (emptyFallbackIndex >= 0) {
+        segments[emptyFallbackIndex] = fallbackSegment;
+      } else {
+        segments.push(fallbackSegment);
+      }
       return segments.join('&');
     }
     return body;
@@ -859,61 +876,74 @@ function installMainWorldBridge(token: string): void {
     }
   };
 
+  const processParsedJson = (rawUrl: string, parsedJson: unknown): void => {
+    try {
+      if (isListenEndpointUrl(rawUrl)) return;
+      if (!parsedJson || typeof parsedJson !== 'object') return;
+      try {
+        const audioSongs = cacheAudioCatalogFromPayload(parsedJson);
+        if (audioSongs.length > 0) post('audio-catalog', audioSongs);
+      } catch {
+        // Audio-quality metadata extraction is best-effort.
+      }
+      const entries: Array<{
+        songId: string;
+        title: string;
+        artist: string;
+        lrcUrl: string;
+      }> = [];
+      collectLyricsEntries(parsedJson, entries, 0);
+      if (entries.length > 0) {
+        const fresh = entries.filter((entry) => {
+          const key = [
+            entry.songId,
+            entry.title,
+            entry.artist,
+            entry.lrcUrl,
+          ].join('|');
+          if (reportedCatalogKeys.has(key)) return false;
+          addBoundedSet(reportedCatalogKeys, key);
+          return true;
+        });
+        if (fresh.length > 0) post('lyrics-catalog', fresh);
+      }
+    } catch {
+      // Never interfere with the page's own network handling.
+    }
+  };
+
   const processNetworkText = (rawUrl: string, text: string): void => {
     try {
       if (isListenEndpointUrl(rawUrl)) return;
       if (!text || text.length > 2_000_000) return;
       const trimmed = text.trim();
       if (!trimmed) return;
-      let parsedJson: unknown = null;
-      let jsonAttempted = false;
       if (
         (trimmed.startsWith('{') || trimmed.startsWith('[')) &&
         trimmed.length < 1_500_000
       ) {
-        jsonAttempted = true;
+        let parsedJson: unknown = null;
         try {
           parsedJson = JSON.parse(trimmed);
         } catch {
           parsedJson = null;
         }
-      }
-      if (jsonAttempted && parsedJson !== null) {
-        try {
-          const audioSongs = cacheAudioCatalogFromPayload(parsedJson);
-          if (audioSongs.length > 0) post('audio-catalog', audioSongs);
-        } catch {
-          // Audio-quality metadata extraction is best-effort.
+        if (parsedJson !== null) {
+          processParsedJson(rawUrl, parsedJson);
+          return;
         }
-        const entries: Array<{
-          songId: string;
-          title: string;
-          artist: string;
-          lrcUrl: string;
-        }> = [];
-        collectLyricsEntries(parsedJson, entries, 0);
-        if (entries.length > 0) {
-          const fresh = entries.filter((entry) => {
-            const key = [
-              entry.songId,
-              entry.title,
-              entry.artist,
-              entry.lrcUrl,
-            ].join('|');
-            if (reportedCatalogKeys.has(key)) return false;
-            addBoundedSet(reportedCatalogKeys, key);
-            return true;
-          });
-          if (fresh.length > 0) post('lyrics-catalog', fresh);
-        }
-        return;
       }
       if (LRC_TIME_PATTERN.test(text)) {
         if (text.length > MAX_LYRICS_RAW_BYTES_LOCAL) return;
         const absoluteUrl = normalizeAllowedResourceUrl(rawUrl);
         if (!absoluteUrl) return;
         if (reportedLrcUrls.get(absoluteUrl) === text.length) return;
-        setBoundedMap(reportedLrcUrls, absoluteUrl, text.length);
+        setBoundedMap(
+          reportedLrcUrls,
+          absoluteUrl,
+          text.length,
+          MAX_LYRICS_RAW_CACHE,
+        );
         post('lyrics-raw', { url: absoluteUrl, rawLrc: text });
       }
     } catch {
@@ -1041,8 +1071,7 @@ function installMainWorldBridge(token: string): void {
             } else if (input instanceof URL) {
               fetchInput = new URL(nextUrl, location.href);
             } else if (input instanceof Request && nextUrl !== rawUrl) {
-              const method = (input.method || 'GET').toUpperCase();
-              if (method === 'GET' || method === 'HEAD') {
+              if (requestMethod === 'GET' || requestMethod === 'HEAD') {
                 try {
                   fetchInput = new Request(nextUrl, input);
                 } catch {
@@ -1063,7 +1092,7 @@ function installMainWorldBridge(token: string): void {
                 fetchInit.body.toString(),
                 nextUrl,
               );
-              fetchInit = { ...fetchInit, body: nextBody };
+              fetchInit = { ...fetchInit, body: new URLSearchParams(nextBody) };
             }
           }
         } catch {
@@ -1117,9 +1146,20 @@ function installMainWorldBridge(token: string): void {
     const nativeSend = XMLHttpRequest.prototype.send;
     const requestUrlKey = '__miguDesktopLyricsUrl';
     const requestMethodKey = '__miguDesktopRequestMethod';
+    const loadListenerKey = '__miguDesktopLoadListener';
     if (typeof nativeOpen === 'function' && typeof nativeSend === 'function') {
       xhrProto.open = function (this: XMLHttpRequest, ...args: unknown[]): unknown {
         try {
+          const selfRecord = this as unknown as Record<string, unknown>;
+          const prevListener = selfRecord[loadListenerKey];
+          if (typeof prevListener === 'function') {
+            try {
+              this.removeEventListener('load', prevListener as EventListener);
+            } catch {
+              // Ignore listener removal errors.
+            }
+            selfRecord[loadListenerKey] = null;
+          }
           const raw = args[1];
           const rawUrl =
             typeof raw === 'string' || raw instanceof URL
@@ -1127,7 +1167,7 @@ function installMainWorldBridge(token: string): void {
               : '';
           const method =
             typeof args[0] === 'string' ? args[0].toUpperCase() : 'GET';
-          (this as unknown as Record<string, unknown>)[requestMethodKey] = method;
+          selfRecord[requestMethodKey] = method;
           let finalUrl = rawUrl;
           if (rawUrl && isListenEndpointUrl(rawUrl)) {
             if (method === 'GET' || method === 'HEAD') {
@@ -1135,7 +1175,7 @@ function installMainWorldBridge(token: string): void {
             }
             if (finalUrl !== rawUrl) args[1] = finalUrl;
           }
-          (this as unknown as Record<string, unknown>)[requestUrlKey] = finalUrl;
+          selfRecord[requestUrlKey] = finalUrl;
         } catch {
           // Ignore URL extraction failures.
         }
@@ -1146,50 +1186,78 @@ function installMainWorldBridge(token: string): void {
       };
       xhrProto.send = function (this: XMLHttpRequest, ...args: unknown[]): unknown {
         try {
-          const url = (this as unknown as Record<string, unknown>)[
-            requestUrlKey
-          ];
+          const selfRecord = this as unknown as Record<string, unknown>;
+          const url = selfRecord[requestUrlKey];
           const method =
-            ((this as unknown as Record<string, unknown>)[requestMethodKey] as
-              | string
-              | undefined) ?? 'GET';
+            (selfRecord[requestMethodKey] as string | undefined) ?? 'GET';
           if (
             typeof url === 'string' &&
             isListenEndpointUrl(url) &&
-            typeof args[0] === 'string' &&
             method !== 'GET' &&
             method !== 'HEAD'
           ) {
-            args[0] = transformListenBody(args[0], url);
-          } else if (
-            typeof url === 'string' &&
-            isListenEndpointUrl(url) &&
-            args[0] instanceof URLSearchParams
-          ) {
-            const nextBody = transformListenBody(args[0].toString(), url);
-            args[0] = new URLSearchParams(nextBody);
+            if (typeof args[0] === 'string') {
+              args[0] = transformListenBody(args[0], url);
+            } else if (args[0] instanceof URLSearchParams) {
+              const nextBody = transformListenBody(args[0].toString(), url);
+              args[0] = new URLSearchParams(nextBody);
+            }
           }
-          if (typeof url === 'string' && url) {
+          if (typeof url === 'string' && url && !isListenEndpointUrl(url)) {
             const xhr = this;
-            xhr.addEventListener(
-              'load',
-              () => {
-                try {
-                  if (isListenEndpointUrl(url)) return;
-                  let text = '';
-                  const responseType = xhr.responseType;
-                  if (!responseType || responseType === 'text') {
-                    text = xhr.responseText;
-                  } else if (responseType === 'json' && xhr.response != null) {
-                    text = JSON.stringify(xhr.response);
-                  }
-                  if (text) processNetworkText(url, text);
-                } catch {
-                  // Ignore inspection errors.
+            const prevListener = selfRecord[loadListenerKey];
+            if (typeof prevListener === 'function') {
+              try {
+                xhr.removeEventListener('load', prevListener as EventListener);
+              } catch {
+                // Ignore listener removal errors.
+              }
+              selfRecord[loadListenerKey] = null;
+            }
+            const onLoad = (): void => {
+              try {
+                selfRecord[loadListenerKey] = null;
+                if (isListenEndpointUrl(url)) return;
+                const contentType =
+                  typeof xhr.getResponseHeader === 'function'
+                    ? xhr.getResponseHeader('content-type') || ''
+                    : '';
+                const baseContentType =
+                  contentType.split(';')[0]?.trim().toLowerCase() || '';
+                if (
+                  /^(?:audio|video|image)\//.test(baseContentType) ||
+                  baseContentType.includes('octet-stream')
+                ) {
+                  return;
                 }
-              },
-              { once: true },
-            );
+                const contentLengthRaw =
+                  typeof xhr.getResponseHeader === 'function'
+                    ? xhr.getResponseHeader('content-length')
+                    : '';
+                const contentLength = contentLengthRaw
+                  ? Number(contentLengthRaw)
+                  : Number.NaN;
+                if (
+                  Number.isFinite(contentLength) &&
+                  contentLength > MAX_NETWORK_INSPECT_BYTES
+                ) {
+                  return;
+                }
+                const responseType = xhr.responseType;
+                if (responseType === 'json') {
+                  if (xhr.response != null && typeof xhr.response === 'object') {
+                    processParsedJson(url, xhr.response);
+                  }
+                } else if (!responseType || responseType === 'text') {
+                  const text = xhr.responseText;
+                  if (text) processNetworkText(url, text);
+                }
+              } catch {
+                // Ignore inspection errors.
+              }
+            };
+            selfRecord[loadListenerKey] = onLoad;
+            xhr.addEventListener('load', onLoad, { once: true });
           }
         } catch {
           // Ignore hook side effects.
@@ -1214,38 +1282,87 @@ function installMainWorldBridge(token: string): void {
     );
   };
 
+  const detachMediaListeners = (element: HTMLMediaElement): void => {
+    for (const name of MEDIA_EVENTS) {
+      try {
+        element.removeEventListener(name, handleMediaEvent, true);
+      } catch {
+        // Ignore listener removal errors.
+      }
+    }
+    mediaSeen.delete(element);
+  };
+
   const pruneMediaRefs = (): HTMLMediaElement[] => {
     const live: HTMLMediaElement[] = [];
-    const seen = new Set<HTMLMediaElement>();
-    for (const ref of mediaRefs) {
+    let needsCompact = false;
+    for (let i = 0; i < mediaRefs.length; i += 1) {
+      let element: HTMLMediaElement | undefined;
       try {
-        const element = ref.deref();
-        if (element && !seen.has(element)) {
-          seen.add(element);
-          live.push(element);
+        element = mediaRefs[i]?.deref();
+      } catch {
+        element = undefined;
+      }
+      if (element) {
+        live.push(element);
+      } else {
+        needsCompact = true;
+      }
+    }
+
+    if (needsCompact) {
+      let write = 0;
+      for (let i = 0; i < mediaRefs.length; i += 1) {
+        const ref = mediaRefs[i]!;
+        let element: HTMLMediaElement | undefined;
+        try {
+          element = ref.deref();
+        } catch {
+          element = undefined;
         }
-      } catch {
-        // Ignore invalid/collected refs.
+        if (element) {
+          mediaRefs[write] = ref;
+          write += 1;
+        }
       }
+      mediaRefs.length = write;
     }
-    const bounded =
-      live.length > MAX_MEDIA_REFS ? live.slice(live.length - MAX_MEDIA_REFS) : live;
-    mediaRefs.length = 0;
-    for (const element of bounded) {
-      try {
-        mediaRefs.push(new WeakRef(element));
-      } catch {
-        // WeakRef should always be available in Chromium; skip if unavailable.
+
+    if (mediaRefs.length > MAX_MEDIA_REFS) {
+      let excess = mediaRefs.length - MAX_MEDIA_REFS;
+      const keptRefs: WeakRef<HTMLMediaElement>[] = [];
+      const keptLive: HTMLMediaElement[] = [];
+      for (let i = 0; i < mediaRefs.length; i += 1) {
+        const ref = mediaRefs[i]!;
+        let element: HTMLMediaElement | undefined;
+        try {
+          element = ref.deref();
+        } catch {
+          element = undefined;
+        }
+        if (!element) continue;
+        if (excess > 0 && element !== activeMedia) {
+          detachMediaListeners(element);
+          excess -= 1;
+          continue;
+        }
+        keptRefs.push(ref);
+        keptLive.push(element);
       }
+      mediaRefs.length = 0;
+      for (const ref of keptRefs) mediaRefs.push(ref);
+      live.length = 0;
+      for (const element of keptLive) live.push(element);
     }
+
     if (
       activeMedia &&
       (activeMedia.paused || activeMedia.ended) &&
-      !bounded.includes(activeMedia)
+      !live.includes(activeMedia)
     ) {
       activeMedia = null;
     }
-    return bounded;
+    return live;
   };
 
   const getActiveMedia = (): HTMLMediaElement | null => {
@@ -1311,10 +1428,10 @@ function installMainWorldBridge(token: string): void {
       snap.isPlaying ? '1' : '0',
       Math.round(snap.currentTime * 10),
       Math.round(snap.duration * 10),
-      snap.mediaSrc ? '1' : '0',
+      snap.mediaSrc,
     ].join('|');
-    lastEmitAt = Date.now();
     if (!force && key === lastStateKey) return;
+    lastEmitAt = Date.now();
     lastStateKey = key;
     post('state', snap);
   };
@@ -1333,7 +1450,7 @@ function installMainWorldBridge(token: string): void {
     }, delay);
   };
 
-  const handleMediaEvent = (event: Event): void => {
+  function handleMediaEvent(event: Event): void {
     const element = event.currentTarget;
     if (!isMediaElement(element)) return;
     if (event.type === 'play' || event.type === 'playing') {
@@ -1342,7 +1459,7 @@ function installMainWorldBridge(token: string): void {
       activeMedia = element;
     }
     requestEmit(URGENT_EVENTS[event.type] === true);
-  };
+  }
 
   const watchMedia = (element: unknown): void => {
     if (!isMediaElement(element) || mediaSeen.has(element)) return;
@@ -1544,11 +1661,16 @@ function installMainWorldBridge(token: string): void {
         meta && typeof meta.album === 'string'
           ? meta.album.slice(0, 120)
           : '咪咕音乐';
-      const metaKey = title ? [title, artist, coverUrl].join('\u0001') : '';
+      const effectiveArtist = artist || '未知歌手';
+      const metaKey = title
+        ? [title, effectiveArtist, coverUrl].join('\u0001')
+        : '';
       const currentMeta = session.metadata;
       const metadataDiffersFromPage =
         metaKey !== ''
-          ? !currentMeta || currentMeta.title !== title || currentMeta.artist !== artist
+          ? !currentMeta ||
+            currentMeta.title !== title ||
+            currentMeta.artist !== effectiveArtist
           : currentMeta !== null && currentMeta !== undefined;
       const needsMetadataUpdate = metaKey !== lastMetadataKey || metadataDiffersFromPage;
 
@@ -1575,7 +1697,7 @@ function installMainWorldBridge(token: string): void {
             artwork: Array<{ src: string; sizes: string; type: string }>;
           } = {
             title,
-            artist: artist || '未知歌手',
+            artist: effectiveArtist,
             album,
             artwork,
           };
@@ -1707,7 +1829,10 @@ function installMainWorldBridge(token: string): void {
       const resources = performance.getEntriesByType('resource');
       for (let i = resources.length - 1; i >= 0; i -= 1) {
         const name = resources[i]?.name ?? '';
-        if (/\/@migusdk[^/?#]*\.js(?:$|[?#])/i.test(name)) return name;
+        if (/\/@migusdk[^/?#]*\.js(?:$|[?#])/i.test(name)) {
+          const allowed = normalizeAllowedResourceUrl(name);
+          if (allowed) return allowed;
+        }
       }
     } catch {
       // Fall back to DOM inspection.
@@ -1718,7 +1843,8 @@ function installMainWorldBridge(token: string): void {
         const el = nodes[i]!;
         const ref = el.getAttribute('href') || el.getAttribute('src') || '';
         if (/@migusdk[^/?#]*\.js(?:$|[?#])/i.test(ref)) {
-          return toAbsoluteUrl(ref);
+          const allowed = normalizeAllowedResourceUrl(ref);
+          if (allowed) return allowed;
         }
       }
     } catch {
@@ -1729,7 +1855,7 @@ function installMainWorldBridge(token: string): void {
 
   const resolveSdkPlayer = async () => {
     if (cachedSdkPlayer) return cachedSdkPlayer;
-    const sdkUrl = findMiguSdkUrl();
+    const sdkUrl = normalizeAllowedResourceUrl(findMiguSdkUrl());
     if (!sdkUrl) return null;
     try {
       const dynamicImport = new Function('u', 'return import(u)') as (
@@ -2007,7 +2133,7 @@ function installMainWorldBridge(token: string): void {
 
   // Inbound messages from the isolated preload world.
   window.addEventListener('message', (event: MessageEvent) => {
-    if (event.source !== window) return;
+    if (event.source !== window || event.origin !== bridgeOrigin) return;
     const data = event.data as
       | { __miguDesktopBridge?: boolean; token?: string; type?: string; payload?: unknown }
       | null;
@@ -2055,24 +2181,38 @@ function installMainWorldBridge(token: string): void {
     if (snapshot().isPlaying) requestEmit(false);
   }, 500);
 
+  const inspectAddedNodeForMedia = (node: Node): void => {
+    if (!(node instanceof Element)) return;
+    const tag = node.tagName;
+    if (tag === 'AUDIO' || tag === 'VIDEO') {
+      if (isMediaElement(node)) watchMedia(node);
+      return;
+    }
+    if (node.childElementCount > 0) {
+      try {
+        const nested = node.querySelectorAll('audio,video');
+        for (let i = 0; i < nested.length; i += 1) {
+          const candidate = nested[i];
+          if (isMediaElement(candidate)) watchMedia(candidate);
+        }
+      } catch {
+        // Ignore query errors on exotic nodes.
+      }
+    }
+  };
+
   const startDomObservation = (): void => {
     scanMedia();
     try {
       const target = document.documentElement || document;
       if (typeof MutationObserver === 'function' && target) {
-        let mediaScanTimer: number | null = null;
-        let lastMediaScanAt = Date.now();
-        const scheduleMediaScan = (): void => {
-          if (mediaScanTimer !== null) return;
-          const wait = Math.max(0, 200 - (Date.now() - lastMediaScanAt));
-          mediaScanTimer = window.setTimeout(() => {
-            mediaScanTimer = null;
-            lastMediaScanAt = Date.now();
-            scanMedia();
-          }, wait);
-        };
-        const observer = new MutationObserver(() => {
-          scheduleMediaScan();
+        const observer = new MutationObserver((mutations) => {
+          for (let i = 0; i < mutations.length; i += 1) {
+            const added = mutations[i]!.addedNodes;
+            for (let j = 0; j < added.length; j += 1) {
+              inspectAddedNodeForMedia(added[j]!);
+            }
+          }
         });
         observer.observe(target, { childList: true, subtree: true });
       }
@@ -2118,7 +2258,7 @@ function sendToMainWorld(type: string, payload: unknown): void {
   try {
     window.postMessage(
       { __miguDesktopBridge: true, token: TOKEN, type, payload },
-      '*',
+      location.origin,
     );
   } catch {
     // Ignore postMessage failures during navigation.
@@ -2154,21 +2294,21 @@ function derivePlaybackState(snapshot: RawMediaSnapshot): PlaybackState {
     mediaSrc: snapshot.mediaSrc,
   });
 
-  const hasDomControls = Boolean(
-    findFirstUsable(root, MIGU_SELECTORS.playPause) ||
-      findFirstUsable(root, MIGU_SELECTORS.previousTrack) ||
-      findFirstUsable(root, MIGU_SELECTORS.nextTrack),
-  );
+  const canControl =
+    snapshot.hasMedia ||
+    Boolean(
+      findFirstUsable(root, MIGU_SELECTORS.playPause) ||
+        findFirstUsable(root, MIGU_SELECTORS.previousTrack) ||
+        findFirstUsable(root, MIGU_SELECTORS.nextTrack),
+    );
 
-  const domDuration = parseClockTime(
-    extractText(root, MIGU_SELECTORS.progressDuration, 32),
-  );
-  const domCurrent = parseClockTime(
-    extractText(root, MIGU_SELECTORS.progressCurrent, 32),
-  );
-
-  let duration = snapshot.duration > 0 ? snapshot.duration : domDuration;
-  let currentTime = snapshot.hasMedia ? snapshot.currentTime : domCurrent;
+  let duration =
+    snapshot.duration > 0
+      ? snapshot.duration
+      : parseClockTime(extractText(root, MIGU_SELECTORS.progressDuration, 32));
+  let currentTime = snapshot.hasMedia
+    ? snapshot.currentTime
+    : parseClockTime(extractText(root, MIGU_SELECTORS.progressCurrent, 32));
   if (!Number.isFinite(duration) || duration < 0) duration = 0;
   if (!Number.isFinite(currentTime) || currentTime < 0) currentTime = 0;
   if (duration > 0) currentTime = Math.min(currentTime, duration);
@@ -2180,7 +2320,7 @@ function derivePlaybackState(snapshot: RawMediaSnapshot): PlaybackState {
     isPlaying: snapshot.isPlaying,
     currentTime: roundTime(currentTime),
     duration: roundTime(duration),
-    canControl: snapshot.hasMedia || hasDomControls,
+    canControl,
     updatedAt: Date.now(),
   };
 }
@@ -2360,7 +2500,9 @@ function handleBridgeAction(payload: unknown): void {
 function isAllowedBridgePage(): boolean {
   try {
     return (
+      window === window.top &&
       location.protocol === 'https:' &&
+      location.port === '' &&
       isAllowedBridgePageHostname(location.hostname)
     );
   } catch {
@@ -2394,9 +2536,16 @@ const lyricsCatalogById = new BoundedCache<string, LyricsCatalogEntry>(
 const lyricsCatalogByTrack = new BoundedCache<string, string>(
   CATALOG_CACHE_LIMIT,
 );
-const lyricsCatalogByTitle = new BoundedCache<string, BoundedSet<string>>(
+const lyricsCatalogByTitle = new BoundedCache<string, LyricsCatalogEntry[]>(
   CATALOG_CACHE_LIMIT,
 );
+const lyricsCatalogByUrl = new BoundedCache<string, LyricsCatalogEntry[]>(
+  CATALOG_CACHE_LIMIT,
+);
+const persistedStorageMemo = new BoundedCache<
+  string,
+  { raw: string; currentId: string }
+>(250);
 const lyricsRawByUrl = new BoundedCache<string, string>(
   LYRICS_RAW_CACHE_LIMIT,
 );
@@ -2534,14 +2683,40 @@ function storeLyricsCatalogEntry(entry: LyricsCatalogEntry): boolean {
   }
   if (entry.title) {
     const titleKey = normalizeLyricsLookup(entry.title);
-    let urls = lyricsCatalogByTitle.get(titleKey);
-    if (!urls) {
-      urls = new BoundedSet<string>(32);
-      lyricsCatalogByTitle.set(titleKey, urls);
-    }
-    if (!urls.has(entry.lrcUrl)) {
-      urls.add(entry.lrcUrl);
+    const list = lyricsCatalogByTitle.get(titleKey) ?? [];
+    const identity = `${entry.lrcUrl}\u0001${normalizeLyricsLookup(entry.artist)}`;
+    const existingIndex = list.findIndex(
+      (candidate) =>
+        `${candidate.lrcUrl}\u0001${normalizeLyricsLookup(candidate.artist)}` ===
+        identity,
+    );
+    if (existingIndex < 0) {
+      list.push({ ...entry });
+      lyricsCatalogByTitle.set(titleKey, list.slice(-32));
       changed = true;
+    } else if (
+      list[existingIndex]!.songId !== entry.songId ||
+      list[existingIndex]!.artist !== entry.artist ||
+      list[existingIndex]!.title !== entry.title
+    ) {
+      list[existingIndex] = { ...entry };
+      lyricsCatalogByTitle.set(titleKey, list);
+      changed = true;
+    }
+
+    const byUrl = lyricsCatalogByUrl.get(entry.lrcUrl) ?? [];
+    const urlIdentity = `${normalizeLyricsLookup(entry.title)}\u0001${normalizeLyricsLookup(entry.artist)}`;
+    const urlIndex = byUrl.findIndex(
+      (candidate) =>
+        `${normalizeLyricsLookup(candidate.title)}\u0001${normalizeLyricsLookup(candidate.artist)}` ===
+        urlIdentity,
+    );
+    if (urlIndex < 0) {
+      byUrl.push({ ...entry });
+      lyricsCatalogByUrl.set(entry.lrcUrl, byUrl.slice(-16));
+    } else {
+      byUrl[urlIndex] = { ...entry };
+      lyricsCatalogByUrl.set(entry.lrcUrl, byUrl);
     }
   }
   return changed;
@@ -2657,11 +2832,11 @@ function handleReloadAudioResultMessage(payload: unknown): void {
     typeof record.audioUrl === 'string' && record.audioUrl.length <= 4096
       ? record.audioUrl
       : '';
-  const actual = isValidAudioQuality(record.actualFormat)
+  const freshActual = isValidAudioQuality(record.actualFormat)
     ? record.actualFormat
     : audioUrl
       ? inferActualQualityFromMediaUrl(audioUrl)
-      : getEffectiveActualAudioQuality();
+      : null;
   const auditions = Number(record.auditionsLength);
   const auditionsLength =
     Number.isFinite(auditions) && auditions > 0 ? Math.round(auditions) : 0;
@@ -2671,15 +2846,16 @@ function handleReloadAudioResultMessage(payload: unknown): void {
       : '';
   const restartedFromStart = record.restartedFromStart === true;
 
-  if (actual) serverActualAudioQuality = actual;
-  lastListenAuditionsLength = auditionsLength;
-  lastListenSongUnsupported = songUnsupported;
-  lastListenMediaAt = Date.now();
-  applyAudioQualityButtonState();
-  renderAudioQualityPopoverIfOpen();
-
   if (!reloaded) {
     const reason = typeof record.reason === 'string' ? record.reason : '';
+    if (reason !== 'unchanged' && freshActual !== null) {
+      serverActualAudioQuality = freshActual;
+      lastListenAuditionsLength = auditionsLength;
+      lastListenSongUnsupported = songUnsupported;
+      lastListenMediaAt = Date.now();
+      applyAudioQualityButtonState();
+      renderAudioQualityPopoverIfOpen();
+    }
     if (reason === 'no-track') {
       showAudioQualityToast(`已设为默认音质：${prefMeta.label}`);
     } else if (reason === 'timeout') {
@@ -2699,6 +2875,14 @@ function handleReloadAudioResultMessage(payload: unknown): void {
     }
     return;
   }
+
+  const actual = freshActual ?? getEffectiveActualAudioQuality();
+  if (freshActual) serverActualAudioQuality = freshActual;
+  lastListenAuditionsLength = auditionsLength;
+  lastListenSongUnsupported = songUnsupported;
+  lastListenMediaAt = Date.now();
+  applyAudioQualityButtonState();
+  renderAudioQualityPopoverIfOpen();
 
   if (actual && isLowerAudioQuality(actual, requested)) {
     const actualMeta = getAudioQualityMeta(actual);
@@ -2768,11 +2952,27 @@ function getCurrentAudioCatalogEntry(): ExtractedAudioFormats | null {
   const exact = audioCatalogByTrack.get(audioTrackLookupKey(title, artist));
   if (exact) return exact;
   const sameTitle = audioCatalogByTitle.get(normalizeAudioLookup(title));
-  if (sameTitle && sameTitle.length === 1) return sameTitle[0] ?? null;
-  if (sameTitle && sameTitle.length > 1) {
-    const normalizedArtist = normalizeAudioLookup(artist);
+  if (!sameTitle || sameTitle.length === 0) return null;
+  if (sameTitle.length === 1) {
+    const only = sameTitle[0];
+    if (
+      only &&
+      entryMatchesTrack(only, title, artist, normalizeAudioLookup)
+    ) {
+      return only;
+    }
+    return null;
+  }
+  const normalizedArtist = normalizeAudioLookup(artist);
+  if (normalizedArtist) {
+    const matchedWithArtist = sameTitle.find(
+      (entry) =>
+        normalizeAudioLookup(entry.artist).length > 0 &&
+        entryMatchesTrack(entry, title, artist, normalizeAudioLookup),
+    );
+    if (matchedWithArtist) return matchedWithArtist;
     const matched = sameTitle.find((entry) =>
-      normalizeAudioLookup(entry.artist).includes(normalizedArtist),
+      entryMatchesTrack(entry, title, artist, normalizeAudioLookup),
     );
     if (matched) return matched;
   }
@@ -2817,6 +3017,20 @@ function handleLyricsRawMessage(payload: unknown): void {
   handleLyricsDataChanged();
 }
 
+function isLyricsUrlKnownForDifferentTrack(
+  lrcUrl: string,
+  title: string,
+  artist: string,
+): boolean {
+  const entries = lyricsCatalogByUrl.get(lrcUrl);
+  if (!entries || entries.length === 0) return false;
+  const titledEntries = entries.filter((entry) => entry.title.trim().length > 0);
+  if (titledEntries.length === 0) return false;
+  return !titledEntries.some((entry) =>
+    entryMatchesTrack(entry, title, artist, normalizeLyricsLookup),
+  );
+}
+
 function resolveCatalogLyricsUrl(title: string, artist: string): string {
   if (persistedSongId) {
     const byId = lyricsCatalogById.get(persistedSongId);
@@ -2831,9 +3045,29 @@ function resolveCatalogLyricsUrl(title: string, artist: string): string {
   if (exact) return exact;
   const titleKey = normalizeLyricsLookup(title);
   const candidates = lyricsCatalogByTitle.get(titleKey);
-  if (candidates && candidates.size === 1) {
-    const [only] = candidates;
-    if (only) return only;
+  if (!candidates || candidates.length === 0) return '';
+  if (candidates.length === 1) {
+    const only = candidates[0];
+    if (
+      only &&
+      entryMatchesTrack(only, title, artist, normalizeLyricsLookup)
+    ) {
+      return only.lrcUrl;
+    }
+    return '';
+  }
+  const normalizedArtist = normalizeLyricsLookup(artist);
+  if (normalizedArtist) {
+    const matchedWithArtist = candidates.find(
+      (entry) =>
+        normalizeLyricsLookup(entry.artist).length > 0 &&
+        entryMatchesTrack(entry, title, artist, normalizeLyricsLookup),
+    );
+    if (matchedWithArtist) return matchedWithArtist.lrcUrl;
+    const matched = candidates.find((entry) =>
+      entryMatchesTrack(entry, title, artist, normalizeLyricsLookup),
+    );
+    if (matched) return matched.lrcUrl;
   }
   return '';
 }
@@ -2859,7 +3093,10 @@ function attemptSendLyrics(allowEmpty: boolean): boolean {
     pendingRawLyrics &&
     Date.now() - pendingRawLyrics.at <= 15_000
   ) {
-    if (!lrcUrl || pendingRawLyrics.url === lrcUrl) {
+    if (
+      (!lrcUrl || pendingRawLyrics.url === lrcUrl) &&
+      !isLyricsUrlKnownForDifferentTrack(pendingRawLyrics.url, title, artist)
+    ) {
       rawLrc = pendingRawLyrics.rawLrc;
       if (!lrcUrl && pendingRawLyrics.url) lrcUrl = pendingRawLyrics.url;
     }
@@ -2923,6 +3160,9 @@ function handleLyricsForPlaybackState(state: PlaybackState): void {
     return;
   }
 
+  if (resolveCatalogLyricsUrl(title, artist) && attemptSendLyrics(false)) {
+    return;
+  }
   scanPersistedLyricsState(true);
   if (attemptSendLyrics(false)) return;
   // Give Migu's by-songids request a short window to populate lrcUrl before
@@ -2974,12 +3214,19 @@ function scanPersistedLyricsState(force = false): void {
         raw.length > 1_500_000 ||
         !/lrc|song|music|player|play|current|pinia|store|persist/i.test(raw)
       ) {
+        persistedStorageMemo.delete(key);
+        continue;
+      }
+      const cached = persistedStorageMemo.get(key);
+      if (cached && cached.raw === raw) {
+        if (cached.currentId) currentId = cached.currentId;
         continue;
       }
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
       } catch {
+        persistedStorageMemo.set(key, { raw, currentId: '' });
         continue;
       }
       if (
@@ -2989,11 +3236,16 @@ function scanPersistedLyricsState(force = false): void {
         try {
           parsed = JSON.parse(parsed);
         } catch {
+          persistedStorageMemo.set(key, { raw, currentId: '' });
           continue;
         }
       }
-      if (!parsed || typeof parsed !== 'object') continue;
+      if (!parsed || typeof parsed !== 'object') {
+        persistedStorageMemo.set(key, { raw, currentId: '' });
+        continue;
+      }
 
+      let keyCurrentId = '';
       const walk = (value: unknown, depth: number, hint: string): void => {
         if (depth > 9 || !value || typeof value !== 'object') return;
         if (Array.isArray(value)) {
@@ -3011,9 +3263,9 @@ function scanPersistedLyricsState(force = false): void {
             record.currentModelId ??
             record.currentTrackId,
         );
-        if (directCurrent) currentId = directCurrent;
+        if (directCurrent) keyCurrentId = directCurrent;
         if (
-          /^(currentModel|currentSong|currentMusic|currentPlaying|currentPlaySong|playModel|songInfo|currentTrack|current)$/i.test(
+          /^(currentModel|currentSong|currentMusic|currentPlaying|currentPlaySong|playModel|songInfo|currentTrack)$/i.test(
             hint,
           )
         ) {
@@ -3023,7 +3275,7 @@ function scanPersistedLyricsState(force = false): void {
               record.resourceId ??
               record.songCode,
           );
-          if (hinted) currentId = hinted;
+          if (hinted) keyCurrentId = hinted;
         }
         for (const childKey of Object.keys(record)) {
           if (
@@ -3041,6 +3293,8 @@ function scanPersistedLyricsState(force = false): void {
         }
       };
       walk(parsed, 0, '');
+      persistedStorageMemo.set(key, { raw, currentId: keyCurrentId });
+      if (keyCurrentId) currentId = keyCurrentId;
     }
     persistedSongId = currentId;
     if (changed || persistedSongId !== previousSongId) {
@@ -3053,18 +3307,101 @@ function scanPersistedLyricsState(force = false): void {
 
 function observeDomMetadata(): void {
   let timer: number | null = null;
+  let pendingUiSync = false;
+  let pendingSnapshotSync = false;
+
+  const isOwnBridgeNode = (node: Node | null): boolean => {
+    const el = node instanceof Element ? node : node?.parentElement ?? null;
+    if (!el) return false;
+    return Boolean(
+      el.closest(
+        `#${AUDIO_QUALITY_POPOVER_ID}, #${AUDIO_QUALITY_TOAST_ID}, #${SETTINGS_GEAR_BTN_ID}, #${NAVIGATION_CONTROLS_ID}, #${AUDIO_QUALITY_BTN_ID}, #${LYRICS_BUTTON_ID}`,
+      ),
+    );
+  };
+
+  const isMetadataRelevantTarget = (node: Node | null): boolean => {
+    if (!node) return false;
+    if (
+      node === document ||
+      node === document.documentElement ||
+      node === document.body
+    ) {
+      return true;
+    }
+    const el = node instanceof Element ? node : node.parentElement;
+    if (!el) return false;
+    if (el.tagName === 'TITLE' || el.tagName === 'HEAD') return true;
+    return Boolean(
+      el.closest('.footer-player, [class*="player"], .player-bar, .player'),
+    );
+  };
+
   const schedule = (): void => {
     if (timer !== null) return;
     timer = window.setTimeout(() => {
       timer = null;
-      ensureClientLinkHideStyle();
-      ensureSettingsGearButton();
-      ensureFooterControls();
-      ensureNavigationControls();
-      scheduleSidebarPopoverFit();
-      if (lastRawSnapshot) handleRawSnapshot(lastRawSnapshot);
+      const runUi = pendingUiSync;
+      const runSnapshot = pendingSnapshotSync;
+      pendingUiSync = false;
+      pendingSnapshotSync = false;
+      if (runUi) {
+        ensureClientLinkHideStyle();
+        ensureSettingsGearButton();
+        ensureFooterControls();
+        ensureNavigationControls();
+        if (
+          document.querySelector(
+            '.migu-aside .el-popper.operate-popover:not([aria-hidden="true"])',
+          )
+        ) {
+          scheduleSidebarPopoverFit();
+        }
+      }
+      if (runSnapshot && lastRawSnapshot) handleRawSnapshot(lastRawSnapshot);
     }, 500);
   };
+
+  const onMutations = (mutations: MutationRecord[]): void => {
+    for (let i = 0; i < mutations.length; i += 1) {
+      const mutation = mutations[i]!;
+      const target = mutation.target;
+      if (isOwnBridgeNode(target)) continue;
+      const el = target instanceof Element ? target : target.parentElement;
+      if (isMetadataRelevantTarget(target)) {
+        pendingSnapshotSync = true;
+        pendingUiSync = true;
+      } else if (el && el.closest('#pageHeader, .migu-aside')) {
+        pendingUiSync = true;
+      } else if (mutation.type === 'childList') {
+        if (
+          !document.getElementById(CLIENT_LINK_HIDE_STYLE_ID) ||
+          !document.getElementById(SETTINGS_GEAR_BTN_ID) ||
+          !document.getElementById(AUDIO_QUALITY_BTN_ID) ||
+          !document.getElementById(NAVIGATION_CONTROLS_ID)
+        ) {
+          pendingUiSync = true;
+        }
+        for (let j = 0; j < mutation.addedNodes.length; j += 1) {
+          const added = mutation.addedNodes[j];
+          if (!(added instanceof Element)) continue;
+          if (
+            added.matches(
+              '.footer-player, [class*="player"], .player-bar, .player',
+            ) ||
+            added.querySelector('.footer-player')
+          ) {
+            pendingSnapshotSync = true;
+            pendingUiSync = true;
+            break;
+          }
+        }
+      }
+      if (pendingSnapshotSync && pendingUiSync) break;
+    }
+    if (pendingUiSync || pendingSnapshotSync) schedule();
+  };
+
   const start = (): void => {
     try {
       ensureClientLinkHideStyle();
@@ -3073,7 +3410,7 @@ function observeDomMetadata(): void {
       ensureNavigationControls();
       const target = document.documentElement || document;
       if (typeof MutationObserver !== 'function' || !target) return;
-      const observer = new MutationObserver(schedule);
+      const observer = new MutationObserver(onMutations);
       observer.observe(target, {
         subtree: true,
         childList: true,
@@ -3225,7 +3562,13 @@ function installSidebarPopoverFit(): void {
     );
     document.addEventListener(
       'scroll',
-      () => {
+      (event) => {
+        if (
+          !(event.target instanceof Element) ||
+          !event.target.closest('.migu-aside')
+        ) {
+          return;
+        }
         if (
           document.querySelector(
             '.migu-aside .el-popper.operate-popover:not([aria-hidden="true"])',
@@ -3234,7 +3577,7 @@ function installSidebarPopoverFit(): void {
           scheduleSidebarPopoverFit();
         }
       },
-      true,
+      { capture: true, passive: true },
     );
     window.addEventListener('resize', () => {
       scheduleSidebarPopoverFit();
@@ -3278,8 +3621,8 @@ function allowMainWorldMessage(type: string): boolean {
   return true;
 }
 
-window.addEventListener('message', (event: MessageEvent) => {
-  if (event.source !== window) return;
+function handlePreloadWindowMessage(event: MessageEvent): void {
+  if (event.source !== window || event.origin !== location.origin) return;
   const data = event.data as MainWorldMessage | null;
   if (!data || data.__miguDesktopBridge !== true || data.token !== TOKEN) return;
   if (typeof data.type !== 'string' || !allowMainWorldMessage(data.type)) {
@@ -3313,11 +3656,7 @@ window.addEventListener('message', (event: MessageEvent) => {
       handleReloadAudioResultMessage(data.payload);
       break;
   }
-});
-
-ipcRenderer.on(IPC.BridgeCommand, (_event, command: unknown) => {
-  executePlayerCommand(command);
-});
+}
 
 const SETTINGS_GEAR_STYLE_ID = 'migudesktop-settings-gear-style';
 const SETTINGS_GEAR_BTN_ID = 'migudesktop-settings-gear-btn';
@@ -3361,9 +3700,13 @@ const SETTINGS_GEAR_CSS = `
 }
 `;
 
-function computeSettingsGearBottomPx(): number {
+let lastSettingsGearBottomPx: number | null = null;
+let lastSettingsGearFooter: Element | null = null;
+let settingsGearDirty = true;
+let settingsGearResizeBound = false;
+
+function computeSettingsGearBottomPx(footer: Element | null): number {
   try {
-    const footer = document.querySelector('.footer-player');
     if (footer) {
       const rect = footer.getBoundingClientRect();
       if (Number.isFinite(rect.height) && rect.height >= 40 && rect.height <= 160) {
@@ -3383,6 +3726,12 @@ function computeSettingsGearBottomPx(): number {
 function ensureSettingsGearButton(): void {
   try {
     if (window !== window.top) return;
+    if (!settingsGearResizeBound) {
+      settingsGearResizeBound = true;
+      window.addEventListener('resize', () => {
+        settingsGearDirty = true;
+      });
+    }
     const styleHost = document.head || document.documentElement;
     if (styleHost && !document.getElementById(SETTINGS_GEAR_STYLE_ID)) {
       const style = document.createElement('style');
@@ -3393,6 +3742,7 @@ function ensureSettingsGearButton(): void {
 
     if (!document.body) return;
     let btn = document.getElementById(SETTINGS_GEAR_BTN_ID) as HTMLButtonElement | null;
+    let created = false;
     if (!btn) {
       btn = document.createElement('button');
       btn.id = SETTINGS_GEAR_BTN_ID;
@@ -3410,10 +3760,24 @@ function ensureSettingsGearButton(): void {
         ipcRenderer.send(IPC.BridgeOpenSettings);
       });
       document.body.appendChild(btn);
+      created = true;
     }
 
-    const bottomPx = computeSettingsGearBottomPx();
-    btn.style.setProperty('--migudesktop-gear-bottom', `${bottomPx}px`);
+    const footer = document.querySelector('.footer-player');
+    if (
+      created ||
+      settingsGearDirty ||
+      footer !== lastSettingsGearFooter ||
+      lastSettingsGearBottomPx === null
+    ) {
+      lastSettingsGearFooter = footer;
+      settingsGearDirty = false;
+      const bottomPx = computeSettingsGearBottomPx(footer);
+      if (created || bottomPx !== lastSettingsGearBottomPx) {
+        lastSettingsGearBottomPx = bottomPx;
+        btn.style.setProperty('--migudesktop-gear-bottom', `${bottomPx}px`);
+      }
+    }
   } catch {
     // Non-critical UI affordance; tray and context menu remain available.
   }
@@ -3742,6 +4106,7 @@ let preferredAudioQuality: AudioQuality = 'PQ';
 let pendingLocalAudioQuality: AudioQuality | null = null;
 let localAudioQualitySeq = 0;
 let audioToastTimer: number | null = null;
+let audioToastHideTimer: number | null = null;
 let audioPopoverDismissBound = false;
 
 function ensureFooterControlsStyle(): void {
@@ -3826,6 +4191,14 @@ function applyLyricsButtonState(): void {
 
 function showAudioQualityToast(message: string, durationMs = 2600): void {
   if (!message || !document.body) return;
+  if (audioToastTimer !== null) {
+    window.clearTimeout(audioToastTimer);
+    audioToastTimer = null;
+  }
+  if (audioToastHideTimer !== null) {
+    window.clearTimeout(audioToastHideTimer);
+    audioToastHideTimer = null;
+  }
   let toast = document.getElementById(
     AUDIO_QUALITY_TOAST_ID,
   ) as HTMLDivElement | null;
@@ -3841,14 +4214,19 @@ function showAudioQualityToast(message: string, durationMs = 2600): void {
   toast.classList.remove('visible');
   void toast.offsetWidth;
   toast.classList.add('visible');
-  if (audioToastTimer !== null) window.clearTimeout(audioToastTimer);
   audioToastTimer = window.setTimeout(() => {
     audioToastTimer = null;
     const node = document.getElementById(AUDIO_QUALITY_TOAST_ID);
     if (!node) return;
     node.classList.remove('visible');
-    window.setTimeout(() => {
-      if (node.isConnected) node.hidden = true;
+    if (audioToastHideTimer !== null) {
+      window.clearTimeout(audioToastHideTimer);
+    }
+    audioToastHideTimer = window.setTimeout(() => {
+      audioToastHideTimer = null;
+      if (node.isConnected && !node.classList.contains('visible')) {
+        node.hidden = true;
+      }
     }, 220);
   }, durationMs);
 }
@@ -4373,32 +4751,38 @@ function ensureNavigationControls(): void {
   }
 }
 
-ipcRenderer.on(IPC.EventNavStateChanged, (_event, raw: unknown) => {
-  if (isNavigationState(raw)) applyNavigationState(raw);
-});
-
-ipcRenderer.on(IPC.EventLyricsVisibilityChanged, (_event, raw: unknown) => {
-  if (typeof raw !== 'boolean') return;
-  lyricsVisible = raw;
-  applyLyricsButtonState();
-});
-
-ipcRenderer.on(IPC.EventAudioQualityChanged, (_event, raw: unknown) => {
-  const next = sanitizeAudioQuality(raw);
-  if (pendingLocalAudioQuality !== null && next !== pendingLocalAudioQuality) {
-    // Ignore a delayed echo from an older rapid selection (A -> B race).
-    return;
-  }
-  const changed = next !== preferredAudioQuality;
-  preferredAudioQuality = next;
-  applyAudioQualityButtonState();
-  if (changed) {
-    sendToMainWorld('reload-audio-quality', next);
-    renderAudioQualityPopoverIfOpen();
-  }
-});
-
 if (isAllowedBridgePage()) {
+  window.addEventListener('message', handlePreloadWindowMessage);
+
+  ipcRenderer.on(IPC.BridgeCommand, (_event, command: unknown) => {
+    executePlayerCommand(command);
+  });
+
+  ipcRenderer.on(IPC.EventNavStateChanged, (_event, raw: unknown) => {
+    if (isNavigationState(raw)) applyNavigationState(raw);
+  });
+
+  ipcRenderer.on(IPC.EventLyricsVisibilityChanged, (_event, raw: unknown) => {
+    if (typeof raw !== 'boolean') return;
+    lyricsVisible = raw;
+    applyLyricsButtonState();
+  });
+
+  ipcRenderer.on(IPC.EventAudioQualityChanged, (_event, raw: unknown) => {
+    const next = sanitizeAudioQuality(raw);
+    if (pendingLocalAudioQuality !== null && next !== pendingLocalAudioQuality) {
+      // Ignore a delayed echo from an older rapid selection (A -> B race).
+      return;
+    }
+    const changed = next !== preferredAudioQuality;
+    preferredAudioQuality = next;
+    applyAudioQualityButtonState();
+    if (changed) {
+      sendToMainWorld('reload-audio-quality', next);
+      renderAudioQualityPopoverIfOpen();
+    }
+  });
+
   // ~2s calibration keeps Windows SMTC timeline state aligned with the real
   // media position for taskbar lyric integrations such as ANYNC/TaskbarLyrics.
   window.setInterval(() => {

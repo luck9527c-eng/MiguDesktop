@@ -6,12 +6,14 @@
  */
 export class BoundedCache<K, V> {
   private readonly entries = new Map<K, V>();
+  private readonly maxEntries: number;
 
-  constructor(private readonly maxEntries: number) {
-    if (!Number.isFinite(maxEntries) || maxEntries <= 0) {
+  constructor(maxEntries: number) {
+    const limit = Math.floor(maxEntries);
+    if (!Number.isFinite(maxEntries) || limit < 1) {
       throw new RangeError('BoundedCache maxEntries must be a positive number');
     }
-    this.maxEntries = Math.floor(maxEntries);
+    this.maxEntries = limit;
   }
 
   get size(): number {

@@ -94,6 +94,7 @@ const mocks = vi.hoisted(() => {
     loadFile = vi.fn(() => Promise.resolve());
     setPosition = vi.fn((x: number, y: number) => {
       this.position = { x, y };
+      this.emit('move');
     });
     getPosition(): [number, number] {
       return [this.position.x, this.position.y];
@@ -123,17 +124,18 @@ vi.mock('../src/main/display', () => ({
 import { MiniPlayerController } from '../src/main/mini-player-window';
 
 function setup(options: { idleDestroyDelayMs?: number } = {}) {
+  const savePosition = vi.fn();
   const controller = new MiniPlayerController({
     preloadPath: 'mini-player-preload.js',
     htmlPath: 'mini.html',
     getPosition: () => null,
-    savePosition: vi.fn(),
+    savePosition,
     isQuitting: () => false,
     ...(options.idleDestroyDelayMs !== undefined
       ? { idleDestroyDelayMs: options.idleDestroyDelayMs }
       : {}),
   });
-  return { controller };
+  return { controller, savePosition };
 }
 
 function playback(title: string): PlaybackState {
@@ -246,5 +248,53 @@ describe('MiniPlayerController on-demand renderer lifecycle', () => {
     expect(win.destroyed).toBe(false);
     vi.advanceTimersByTime(1);
     expect(win.destroyed).toBe(true);
+  });
+
+  it('suppresses programmatic move saves, applies position once per show, and saves user moves when visible', () => {
+    vi.useFakeTimers();
+    const { controller, savePosition } = setup();
+    controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    // Before load completes, applyPosition has not run yet; hidden move events are ignored.
+    expect(win.setPosition).toHaveBeenCalledTimes(0);
+    win.position = { x: 100, y: 120 };
+    win.emit('move');
+    vi.advanceTimersByTime(500);
+    expect(savePosition).not.toHaveBeenCalled();
+
+    // First reveal applies position once and suppresses the move event emitted by setPosition.
+    win.emit('ready-to-show');
+    expect(win.setPosition).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(500);
+    expect(savePosition).not.toHaveBeenCalled();
+
+    // Subsequent show() on already-loaded window also applies position only once.
+    controller.hide();
+    controller.show();
+    expect(win.setPosition).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(500);
+    expect(savePosition).not.toHaveBeenCalled();
+
+    // User drag while visible persists position after debounce.
+    win.position = { x: 320, y: 440 };
+    win.emit('move');
+    vi.advanceTimersByTime(250);
+    expect(savePosition).toHaveBeenCalledTimes(1);
+    expect(savePosition).toHaveBeenCalledWith({ x: 320, y: 440 });
+  });
+
+  it('restores a minimized mini player window in focusOrShow()', () => {
+    const { controller } = setup();
+    controller.show();
+    const win = mocks.FakeBrowserWindow.instances.at(-1)!;
+    win.emit('ready-to-show');
+
+    win.isMinimized.mockReturnValue(true);
+    win.restore.mockClear();
+    win.focus.mockClear();
+
+    controller.focusOrShow();
+    expect(win.restore).toHaveBeenCalledTimes(1);
+    expect(win.focus).toHaveBeenCalledTimes(1);
   });
 });

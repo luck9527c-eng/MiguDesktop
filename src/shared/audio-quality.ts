@@ -453,14 +453,27 @@ export function ensureListenFallbackContentId(rawUrl: string): string {
   const { base, query, hasQuery, hash } = splitRawUrl(rawUrl);
   const segments = hasQuery && query ? query.split('&') : [];
   let contentId = '';
-  let hasFallback = false;
-  for (const segment of segments) {
+  let emptyFallbackIndex = -1;
+  let hasNonEmptyFallback = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
     const key = decodeQueryKey(segment);
-    if (key === 'lowerQualityContentId') hasFallback = true;
+    if (key === 'lowerQualityContentId') {
+      if (decodeQueryValue(segment).trim()) {
+        hasNonEmptyFallback = true;
+      } else if (emptyFallbackIndex === -1) {
+        emptyFallbackIndex = i;
+      }
+    }
     if (key === 'contentId') contentId = decodeQueryValue(segment);
   }
-  if (hasFallback || !contentId) return rawUrl;
-  segments.push(`lowerQualityContentId=${encodeURIComponent(contentId)}`);
+  if (hasNonEmptyFallback || !contentId) return rawUrl;
+  const fallbackSegment = `lowerQualityContentId=${encodeURIComponent(contentId)}`;
+  if (emptyFallbackIndex >= 0) {
+    segments[emptyFallbackIndex] = fallbackSegment;
+  } else {
+    segments.push(fallbackSegment);
+  }
   return `${base}?${segments.join('&')}${hash}`;
 }
 
@@ -490,7 +503,7 @@ export function rewriteListenRequestBody(
     return body;
   }
   if (/^[A-Za-z0-9_%+.-]+=[^&]*(?:&[A-Za-z0-9_%+.-]+=[^&]*)*$/.test(trimmed)) {
-    const segments = body.split('&');
+    const segments = trimmed.split('&');
     let replaced = false;
     const next = segments.map((segment) => {
       if (decodeQueryKey(segment) === 'toneFlag') {
@@ -505,6 +518,26 @@ export function rewriteListenRequestBody(
   return body;
 }
 
+const QUALITY_QUERY_PARAMS = new Set(['toneflag', 'format', 'formattype']);
+const ZQ24_BOUNDED_PATTERN =
+  /(?:^|[\/_\-.])(?:zq24|24bit|24-bit|hi-?res|hires)(?:[\/_\-.]|$)/;
+const MP3_320_BOUNDED_PATTERN =
+  /(?:^|[\/_\-.])(?:mp3[_-]?320|320k(?:bps)?)(?:[\/_\-.]|$)/;
+const MP3_128_BOUNDED_PATTERN =
+  /(?:^|[\/_\-.])(?:mp3[_-]?128|128k(?:bps)?)(?:[\/_\-.]|$)/;
+
+function inferQualityFromQueryValue(rawValue: string): AudioQuality | null {
+  const normalized = normalizeQualityToken(rawValue);
+  if (normalized) return normalized;
+  const lower = rawValue.trim().toLowerCase();
+  if (!lower) return null;
+  if (ZQ24_BOUNDED_PATTERN.test(lower)) return 'ZQ24';
+  if (MP3_320_BOUNDED_PATTERN.test(lower)) return 'HQ';
+  if (MP3_128_BOUNDED_PATTERN.test(lower)) return 'PQ';
+  if (/(?:^|[\/_\-.])flac(?:[\/_\-.]|$)/.test(lower)) return 'SQ';
+  return null;
+}
+
 /**
  * Best-effort quality detection from the actual media URL emitted by Migu's
  * CDN (for example `MP3_128...mp3`, `MP3_320...mp3`, `.flac`, or a `ZQ24`
@@ -514,30 +547,67 @@ export function inferActualQualityFromMediaUrl(
   mediaUrl: string,
 ): AudioQuality | null {
   if (typeof mediaUrl !== 'string') return null;
-  const text = mediaUrl.trim().toLowerCase();
-  if (!text) return null;
-  if (/(?:zq24|24bit|24-bit|hi-?res|hires|master)/.test(text)) {
+  const trimmed = mediaUrl.trim();
+  if (!trimmed) return null;
+
+  let pathname = '';
+  const queryValues: string[] = [];
+  try {
+    const parsed = new URL(trimmed, 'https://migu.invalid');
+    pathname = parsed.pathname.toLowerCase();
+    for (const [key, value] of parsed.searchParams.entries()) {
+      if (QUALITY_QUERY_PARAMS.has(key.toLowerCase())) {
+        queryValues.push(value);
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  // 1. Explicit 24-bit / Hi-Res markers in pathname or quality query params.
+  if (ZQ24_BOUNDED_PATTERN.test(pathname)) {
     return 'ZQ24';
   }
+  for (const value of queryValues) {
+    if (inferQualityFromQueryValue(value) === 'ZQ24') {
+      return 'ZQ24';
+    }
+  }
+
+  // 2. Explicit format/bitrate markers in pathname (ahead of loose 2-letter tokens).
+  if (MP3_320_BOUNDED_PATTERN.test(pathname)) {
+    return 'HQ';
+  }
+  if (MP3_128_BOUNDED_PATTERN.test(pathname)) {
+    return 'PQ';
+  }
   if (
-    /\.flac(?:$|[?#])/.test(text) ||
-    /(?:^|[\/_\-.?=&])flac(?:[\/_\-.?&=]|$)/.test(text) ||
-    /(?:^|[\/_\-.?=&])sq(?:[\/_\-.?&=]|$)/.test(text)
+    /\.flac$/.test(pathname) ||
+    /(?:^|[\/_\-.])flac(?:[\/_\-.]|$)/.test(pathname)
   ) {
     return 'SQ';
   }
-  if (
-    /(?:mp3[_-]?320|320k(?:bps)?)/.test(text) ||
-    /(?:^|[\/_\-.?=&])hq(?:[\/_\-.?&=]|$)/.test(text) ||
-    /(?:^|[\/_\-.])320(?:[\/_\-.?&=]|$)/.test(text)
-  ) {
+  if (/(?:^|[\/_\-.])320(?:[\/_\-.]|$)/.test(pathname)) {
     return 'HQ';
   }
-  if (
-    /(?:mp3[_-]?128|128k(?:bps)?)/.test(text) ||
-    /(?:^|[\/_\-.?=&])pq(?:[\/_\-.?&=]|$)/.test(text) ||
-    /(?:^|[\/_\-.])128(?:[\/_\-.?&=]|$)/.test(text)
-  ) {
+  if (/(?:^|[\/_\-.])128(?:[\/_\-.]|$)/.test(pathname)) {
+    return 'PQ';
+  }
+
+  // 3. Explicit quality query params (`toneFlag`, `format`, `formatType`).
+  for (const value of queryValues) {
+    const inferred = inferQualityFromQueryValue(value);
+    if (inferred) return inferred;
+  }
+
+  // 4. Loose 2-letter tier tokens in pathname.
+  if (/(?:^|[\/_\-.])sq(?:[\/_\-.]|$)/.test(pathname)) {
+    return 'SQ';
+  }
+  if (/(?:^|[\/_\-.])hq(?:[\/_\-.]|$)/.test(pathname)) {
+    return 'HQ';
+  }
+  if (/(?:^|[\/_\-.])pq(?:[\/_\-.]|$)/.test(pathname)) {
     return 'PQ';
   }
   return null;
