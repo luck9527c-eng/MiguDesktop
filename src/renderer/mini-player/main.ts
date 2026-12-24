@@ -182,9 +182,7 @@ function render(state: PlaybackState): void {
 
   const seekable = isSeekable(state);
   if (scrubbingPointerId !== null && !seekable) {
-    scrubbingPointerId = null;
-    scrubTargetTime = null;
-    progress.classList.remove('is-scrubbing');
+    cancelScrub(false);
   }
   if (scrubbingPointerId === null) {
     renderProgress(state.currentTime, state.duration, seekable);
@@ -250,8 +248,26 @@ function timeFromClientX(clientX: number): number | null {
   return ratio * currentState.duration;
 }
 
+function cancelScrub(rerender = true): void {
+  if (scrubbingPointerId === null) return;
+  const pointerId = scrubbingPointerId;
+  scrubbingPointerId = null;
+  scrubTargetTime = null;
+  progress.classList.remove('is-scrubbing');
+  try {
+    if (progress.hasPointerCapture(pointerId)) {
+      progress.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Ignore pointer capture release errors.
+  }
+  if (rerender) {
+    renderProgress(currentState.currentTime, currentState.duration, isSeekable());
+  }
+}
+
 progress.addEventListener('pointerdown', (event: PointerEvent) => {
-  if (event.button !== 0 || !isSeekable()) return;
+  if (event.button !== 0 || scrubbingPointerId !== null || !isSeekable()) return;
   const target = timeFromClientX(event.clientX);
   if (target === null) return;
   event.preventDefault();
@@ -268,6 +284,10 @@ progress.addEventListener('pointerdown', (event: PointerEvent) => {
 
 progress.addEventListener('pointermove', (event: PointerEvent) => {
   if (scrubbingPointerId !== event.pointerId) return;
+  if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
+    finishScrub(event, true);
+    return;
+  }
   const target = timeFromClientX(event.clientX);
   if (target === null) return;
   scrubTargetTime = target;
@@ -304,6 +324,19 @@ progress.addEventListener('pointerup', (event: PointerEvent) => {
 progress.addEventListener('pointercancel', (event: PointerEvent) => {
   finishScrub(event, false);
 });
+
+progress.addEventListener('lostpointercapture', () => {
+  cancelScrub(true);
+});
+
+const handleWindowBlur = (): void => {
+  cancelScrub(true);
+};
+const handleVisibilityChange = (): void => {
+  if (document.hidden) cancelScrub(true);
+};
+window.addEventListener('blur', handleWindowBlur);
+document.addEventListener('visibilitychange', handleVisibilityChange);
 
 progress.addEventListener('keydown', (event: KeyboardEvent) => {
   if (!isSeekable()) return;
@@ -347,6 +380,9 @@ const unsubscribePlayback = api.onPlaybackChanged((state) => {
 });
 
 window.addEventListener('beforeunload', () => {
+  cancelScrub(false);
+  window.removeEventListener('blur', handleWindowBlur);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
   unsubscribePlayback();
 });
 

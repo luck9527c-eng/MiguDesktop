@@ -239,7 +239,7 @@ function renderLyrics(): void {
   for (const radio of lyricsModeRadios) {
     radio.checked = radio.value === lyrics.mode;
   }
-  if (!draggingLyricsFontSize && document.activeElement !== lyricsFontSize) {
+  if (!draggingLyricsFontSize) {
     lyricsFontSize.value = String(lyrics.fontSize);
     lyricsFontSizeValue.textContent = `${lyrics.fontSize}px`;
   }

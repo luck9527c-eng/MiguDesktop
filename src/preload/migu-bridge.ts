@@ -1986,12 +1986,27 @@ function installMainWorldBridge(token: string): void {
       (typeof player.audioEngine?.getOriginAudio === 'function'
         ? player.audioEngine.getOriginAudio()
         : player.audioEngine?.audio) || getActiveMedia();
-    const savedTime =
-      audio && Number.isFinite(audio.currentTime) && audio.currentTime > 0
+    const modelId = String(model.id);
+    const sameBatchModel =
+      batchSnapshot !== null && batchSnapshot.modelId === modelId;
+    const savedTime = sameBatchModel
+      ? batchSnapshot!.savedTime
+      : audio && Number.isFinite(audio.currentTime) && audio.currentTime > 0
         ? audio.currentTime
         : 0;
-    const initialSrc = audio ? audio.currentSrc || audio.src || '' : '';
-    const wasPlaying = audio ? !audio.paused && !audio.ended : false;
+    const initialSrc = sameBatchModel
+      ? batchSnapshot!.initialSrc
+      : audio
+        ? audio.currentSrc || audio.src || ''
+        : '';
+    const wasPlaying = sameBatchModel
+      ? batchSnapshot!.wasPlaying
+      : audio
+        ? !audio.paused && !audio.ended
+        : false;
+    if (!sameBatchModel) {
+      batchSnapshot = { modelId, savedTime, initialSrc, wasPlaying };
+    }
     const prevSeq = listenMediaSeq;
 
     try {
@@ -2135,9 +2150,17 @@ function installMainWorldBridge(token: string): void {
     });
   };
 
+  let batchSnapshot: {
+    modelId: string;
+    savedTime: number;
+    initialSrc: string;
+    wasPlaying: boolean;
+  } | null = null;
+
   const drainReloadQueue = async (): Promise<void> => {
     if (reloadInFlight) return;
     reloadInFlight = true;
+    batchSnapshot = null;
     try {
       while (pendingReloadQuality !== null) {
         const quality = pendingReloadQuality;
@@ -2150,6 +2173,7 @@ function installMainWorldBridge(token: string): void {
         }
       }
     } finally {
+      batchSnapshot = null;
       reloadInFlight = false;
       if (pendingReloadQuality !== null) void drainReloadQueue();
     }
@@ -2393,13 +2417,20 @@ function handleRawSnapshot(snapshot: RawMediaSnapshot): void {
     mediaSrc !== lastQualityMediaSrc;
   const recentlyFromListenMedia =
     lastListenMediaAt > 0 && Date.now() - lastListenMediaAt < 15_000;
+  const matchesRecentListen =
+    recentlyFromListenMedia &&
+    ((mediaSrc !== '' &&
+      lastListenAudioUrl !== '' &&
+      mediaSrc === lastListenAudioUrl) ||
+      mediaSrc === '');
   let actualStateChanged = false;
-  if (trackChanged || (mediaChanged && !recentlyFromListenMedia)) {
+  if ((trackChanged || mediaChanged) && !matchesRecentListen) {
     // New track or materially different stream: stale server actual-quality
     // metadata must not leak onto the next payload.
     serverActualAudioQuality = null;
     lastListenAuditionsLength = 0;
     lastListenSongUnsupported = false;
+    lastListenAudioUrl = '';
     actualStateChanged = true;
   }
   if (trackKey !== lastQualityTrackKey) lastQualityTrackKey = trackKey;
@@ -2600,12 +2631,18 @@ let persistedSongId = '';
 let lastQualityTrackKey = '';
 let lastQualityMediaSrc = '';
 let lastListenMediaAt = 0;
+let lastListenAudioUrl = '';
 let activeLyricsTitle = '';
 let activeLyricsArtist = '';
 let lastBridgeLyricsSignature = '';
 let lastPersistedLyricsScanAt = 0;
 let lyricsEmptyFallbackTimer: number | null = null;
-let pendingRawLyrics: { url: string; rawLrc: string; at: number } | null = null;
+let pendingRawLyrics: {
+  url: string;
+  rawLrc: string;
+  at: number;
+  consumed: boolean;
+} | null = null;
 
 function normalizeLyricsLookup(value: string): string {
   return value
@@ -2842,7 +2879,11 @@ function handleListenMediaMessage(payload: unknown): void {
     : audioUrl
       ? inferActualQualityFromMediaUrl(audioUrl)
       : null;
+  if (record.ok === false && !audioUrl && actual === null) {
+    return;
+  }
   serverActualAudioQuality = actual;
+  lastListenAudioUrl = audioUrl;
   const auditions = Number(record.auditionsLength);
   lastListenAuditionsLength =
     Number.isFinite(auditions) && auditions > 0 ? Math.round(auditions) : 0;
@@ -2910,6 +2951,7 @@ function handleReloadAudioResultMessage(payload: unknown): void {
 
   const actual = freshActual ?? getEffectiveActualAudioQuality();
   if (freshActual) serverActualAudioQuality = freshActual;
+  if (audioUrl) lastListenAudioUrl = audioUrl;
   lastListenAuditionsLength = auditionsLength;
   lastListenSongUnsupported = songUnsupported;
   lastListenMediaAt = Date.now();
@@ -3045,7 +3087,7 @@ function handleLyricsRawMessage(payload: unknown): void {
   const url = normalizeLyricsResourceUrl(record.url);
   if (!url) return;
   lyricsRawByUrl.set(url, rawLrc);
-  pendingRawLyrics = { url, rawLrc, at: Date.now() };
+  pendingRawLyrics = { url, rawLrc, at: Date.now(), consumed: false };
   handleLyricsDataChanged();
 }
 
@@ -3130,6 +3172,7 @@ function attemptSendLyrics(allowEmpty: boolean): boolean {
       !isLyricsUrlKnownForDifferentTrack(pendingRawLyrics.url, title, artist)
     ) {
       rawLrc = pendingRawLyrics.rawLrc;
+      pendingRawLyrics.consumed = true;
       if (!lrcUrl && pendingRawLyrics.url) lrcUrl = pendingRawLyrics.url;
     }
   }
@@ -3137,18 +3180,48 @@ function attemptSendLyrics(allowEmpty: boolean): boolean {
 
   if (!lrcUrl && !rawLrc && !allowEmpty) return false;
   const audioEntry = getCurrentAudioCatalogEntry();
-  const resolvedSongId =
-    (persistedSongId &&
-    (!lyricsCatalogById.get(persistedSongId) ||
+  const persistedLyricsEntry = persistedSongId
+    ? lyricsCatalogById.get(persistedSongId)
+    : undefined;
+  const persistedAudioEntry = persistedSongId
+    ? audioCatalogBySongId.get(persistedSongId)
+    : undefined;
+  const persistedVerified =
+    Boolean(persistedSongId) &&
+    ((persistedLyricsEntry !== undefined &&
       entryMatchesTrack(
-        lyricsCatalogById.get(persistedSongId)!,
+        persistedLyricsEntry,
         title,
         artist,
         normalizeLyricsLookup,
-      ))
-      ? persistedSongId
-      : '') ||
+      )) ||
+      (persistedAudioEntry !== undefined &&
+        entryMatchesTrack(
+          persistedAudioEntry,
+          title,
+          artist,
+          normalizeAudioLookup,
+        )));
+  const persistedContradicted =
+    Boolean(persistedSongId) &&
+    ((persistedLyricsEntry !== undefined &&
+      !entryMatchesTrack(
+        persistedLyricsEntry,
+        title,
+        artist,
+        normalizeLyricsLookup,
+      )) ||
+      (persistedAudioEntry !== undefined &&
+        !entryMatchesTrack(
+          persistedAudioEntry,
+          title,
+          artist,
+          normalizeAudioLookup,
+        )));
+  const resolvedSongId =
+    (persistedVerified ? persistedSongId : '') ||
     audioEntry?.songId ||
+    (!persistedContradicted ? persistedSongId : '') ||
     '';
 
   const payload: BridgeLyricsPayload = {
@@ -3189,7 +3262,12 @@ function handleLyricsForPlaybackState(state: PlaybackState): void {
 
   activeLyricsTitle = title;
   activeLyricsArtist = artist;
-  pendingRawLyrics = null;
+  if (
+    pendingRawLyrics &&
+    (pendingRawLyrics.consumed || Date.now() - pendingRawLyrics.at > 15_000)
+  ) {
+    pendingRawLyrics = null;
+  }
   lastBridgeLyricsSignature = '';
   if (lyricsEmptyFallbackTimer !== null) {
     window.clearTimeout(lyricsEmptyFallbackTimer);

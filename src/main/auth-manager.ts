@@ -1160,6 +1160,7 @@ export class AuthManager {
   private autoLoginCooldownUntil = 0;
   private autoLoginWindow: BrowserWindow | null = null;
   private deferredManualLoginShow = false;
+  private startDeferredManualPoll: (() => void) | null = null;
   private manualRelayCleanup: (() => void) | null = null;
   private mainStorageSyncCleanup: (() => void) | null = null;
   private logoutGeneration = 0;
@@ -1344,9 +1345,13 @@ export class AuthManager {
     const win = this.autoLoginWindow;
     if (!win || win.isDestroyed()) {
       this.deferredManualLoginShow = false;
+      this.startDeferredManualPoll = null;
       return;
     }
     this.deferredManualLoginShow = false;
+    const startPoll = this.startDeferredManualPoll;
+    this.startDeferredManualPoll = null;
+    startPoll?.();
     this.showAutoLoginWindow(win);
     this.logInfo(formatAuthEventMeta('manual-login-window-shown'));
   }
@@ -2222,6 +2227,7 @@ export class AuthManager {
   }
 
   private clearManualRelayListener(): void {
+    this.startDeferredManualPoll = null;
     if (this.manualRelayCleanup) {
       try {
         this.manualRelayCleanup();
@@ -2329,6 +2335,14 @@ export class AuthManager {
     };
 
     let pollTimer: unknown = null;
+    const startPollTimer = (): void => {
+      if (pollTimer !== null || completed || this.disposed || win.isDestroyed()) {
+        return;
+      }
+      pollTimer = this.timers.setInterval(() => {
+        void checkManualCompletion();
+      }, this.manualLoginPollMs);
+    };
     try {
       if (typeof win.webContents?.on === 'function') {
         win.webContents.on('will-navigate', onManualNav);
@@ -2345,9 +2359,6 @@ export class AuthManager {
           onClosed,
         );
       }
-      pollTimer = this.timers.setInterval(() => {
-        void checkManualCompletion();
-      }, this.manualLoginPollMs);
 
       this.manualRelayCleanup = () => {
         if (pollTimer !== null) {
@@ -2402,9 +2413,12 @@ export class AuthManager {
     }
     if (shouldShow) {
       this.deferredManualLoginShow = false;
+      this.startDeferredManualPoll = null;
+      startPollTimer();
       this.showAutoLoginWindow(win);
     } else {
       this.deferredManualLoginShow = true;
+      this.startDeferredManualPoll = startPollTimer;
     }
     this.logWarn(
       `${formatAutoLoginLogMeta({ outcome })}${shouldShow ? '' : ' deferred=true'}`,

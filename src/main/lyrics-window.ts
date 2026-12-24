@@ -365,6 +365,7 @@ export class LyricsWindowController {
     });
 
     const markLoadedAndReveal = (): void => {
+      if (this.win !== win) return;
       this.loaded = true;
       if (this.pendingShow && !win.isDestroyed() && !win.isVisible()) {
         this.reveal(win);

@@ -218,7 +218,9 @@ function renderCover(url: string): void {
     return;
   }
   if (desired !== loadedCoverUrl) {
+    failedCoverUrl = '';
     loadedCoverUrl = desired;
+    cover.classList.remove('has-image');
     coverImg.src = desired;
   }
 }
@@ -613,7 +615,7 @@ coverImg.addEventListener(
 coverImg.addEventListener(
   'error',
   () => {
-    if (loadedCoverUrl) {
+    if (loadedCoverUrl && coverImg.getAttribute('src') === loadedCoverUrl) {
       failedCoverUrl = loadedCoverUrl;
       loadedCoverUrl = '';
       cover.classList.remove('has-image');

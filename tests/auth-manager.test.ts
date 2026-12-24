@@ -1069,7 +1069,7 @@ describe('AuthManager auto-login', () => {
     const login = createLoginWindowFake({
       formProbe: () => ({ ready: false, captcha: true, secondary: false }),
     });
-    const { manager, messages } = setupManager({
+    const { manager, messages, timers } = setupManager({
       cookies,
       credentialStore,
       createLoginWindow: () => login.win,
@@ -1080,12 +1080,14 @@ describe('AuthManager auto-login', () => {
     expect(outcome.autoLogin).toBe('captcha');
     expect(login.rawWin.show).not.toHaveBeenCalled();
     expect(login.rawWin.focus).not.toHaveBeenCalled();
+    expect(timers.intervals.size).toBe(0);
     expect(messages.join('\n')).toContain('deferred=true');
 
-    // User opens main window from system tray -> deferred login window is now presented.
+    // User opens main window from system tray -> deferred login window is now presented and polling starts.
     manager.notifyMainWindowShown();
     expect(login.rawWin.show).toHaveBeenCalledTimes(1);
     expect(login.rawWin.focus).toHaveBeenCalledTimes(1);
+    expect(timers.intervals.size).toBe(1);
   });
 });
 

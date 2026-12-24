@@ -178,7 +178,13 @@ export class UpdaterManager {
    * the updater cannot reach GitHub or has no app-update.yml.
    */
   check(): Promise<UpdateState> {
-    if (this.downloadPromise) return Promise.resolve(this.getState());
+    if (
+      this.downloadPromise ||
+      this.installing ||
+      this.state.status === 'downloaded'
+    ) {
+      return Promise.resolve(this.getState());
+    }
     if (this.checkPromise) return this.checkPromise;
     this.checkPromise = this.doCheck().finally(() => {
       this.checkPromise = null;
@@ -372,6 +378,9 @@ export class UpdaterManager {
           this.updaterMetadataReady = true;
         }
       }
+      if (!this.updaterMetadataReady) {
+        throw new Error('未能从更新源获取新版本安装包元数据（latest.yml）');
+      }
       await autoUpdater.downloadUpdate();
       if (this.state.status === 'error') {
         return this.getState();
@@ -398,7 +407,7 @@ export class UpdaterManager {
 
   /** Quit and install a previously downloaded update. */
   install(): boolean {
-    if (this.state.status !== 'downloaded') return false;
+    if (this.state.status !== 'downloaded' || this.installing) return false;
     this.installing = true;
     const prevErrorCount = this.installErrorCount;
     try {

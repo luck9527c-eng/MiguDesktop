@@ -83,10 +83,10 @@ describe('UpdaterManager', () => {
     expect(manager.getState().status).toBe('downloaded');
   });
 
-  it('still runs a normal check after a download has finished', async () => {
-    let resolveDownload!: () => void;
-    const downloadGate = new Promise<void>((resolve) => {
-      resolveDownload = resolve;
+  it('still runs a normal check after a failed download clears downloadPromise', async () => {
+    let rejectDownload!: (err: Error) => void;
+    const downloadGate = new Promise<void>((_resolve, reject) => {
+      rejectDownload = reject;
     });
     mocks.autoUpdater.downloadUpdate.mockImplementation(() => downloadGate);
     mocks.autoUpdater.checkForUpdates.mockResolvedValue({
@@ -99,13 +99,10 @@ describe('UpdaterManager', () => {
       releaseNotes: '',
     });
     const downloadPromise = manager.download();
-    resolveDownload();
+    rejectDownload(new Error('network interrupted'));
     await downloadPromise;
+    expect(manager.getState().status).toBe('error');
 
-    mocks.handlers.get('update-available')?.({
-      version: '1.0.2',
-      releaseNotes: 'Next',
-    });
     const state = await manager.check();
     expect(mocks.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
     expect(state.status).toBe('not-available');
@@ -237,5 +234,49 @@ describe('UpdaterManager', () => {
     expect(manager.getState().errorMessage).toContain(
       '安装更新失败：async installer failure',
     );
+  });
+
+  it('guards check() when status is downloaded or install is in progress, and rejects re-entrant install()', async () => {
+    const { manager } = createManager();
+    mocks.handlers.get('update-available')?.({
+      version: '1.1.0',
+      releaseNotes: 'Ready',
+    });
+    mocks.autoUpdater.downloadUpdate.mockResolvedValueOnce(undefined);
+    await manager.download();
+    expect(manager.getState().status).toBe('downloaded');
+
+    const checkedWhileDownloaded = await manager.check();
+    expect(checkedWhileDownloaded.status).toBe('downloaded');
+    expect(mocks.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+
+    mocks.autoUpdater.quitAndInstall.mockImplementation(() => undefined);
+    expect(manager.install()).toBe(true);
+    expect(manager.install()).toBe(false);
+    expect(mocks.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
+    expect((await manager.check()).status).toBe('downloaded');
+  });
+
+  it('fails cleanly instead of calling downloadUpdate when fallback metadata refresh cannot find newer latest.yml', async () => {
+    const customFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tag_name: 'v1.4.0',
+        body: 'Notes',
+        html_url: 'https://github.com/luck9527c-eng/MiguDesktop/releases/tag/v1.4.0',
+      }),
+    })) as unknown as (url: string, init?: RequestInit) => Promise<Response>;
+
+    mocks.autoUpdater.checkForUpdates
+      .mockRejectedValueOnce(new Error('network blip'))
+      .mockResolvedValueOnce({ updateInfo: { version: '1.0.0', releaseNotes: '' } });
+
+    const { manager } = createManager({ fetch: customFetch });
+    await manager.check();
+    const state = await manager.download();
+    expect(mocks.autoUpdater.downloadUpdate).not.toHaveBeenCalled();
+    expect(state.status).toBe('error');
+    expect(state.errorMessage).toContain('latest.yml');
   });
 });

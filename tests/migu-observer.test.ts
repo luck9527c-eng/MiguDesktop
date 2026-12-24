@@ -61,7 +61,15 @@ describe('migu-bridge DOM metadata observer', () => {
       path.resolve(process.cwd(), 'src/preload/settings-preload.ts'),
       'utf8',
     );
+    const lyricsPreload = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/preload/lyrics-preload.ts'),
+      'utf8',
+    );
     expect(miniPreload).toContain("if (typeof listener !== 'function') return () => {};");
     expect(settingsPreload).toContain("if (typeof listener !== 'function') return () => {};");
+    expect(lyricsPreload).toContain("if (typeof listener !== 'function') return () => {};");
+    expect(bridgeSource).toContain('lastListenAudioUrl');
+    expect(bridgeSource).toContain('pendingRawLyrics.consumed');
+    expect(bridgeSource).toContain('batchSnapshot');
   });
 });
