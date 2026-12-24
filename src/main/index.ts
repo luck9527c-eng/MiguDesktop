@@ -66,6 +66,7 @@ import {
   planLyricsWindowSync,
   type LyricsWindowSyncPlan,
 } from './lyrics-sync';
+import { resolveMiguLyricsUrlFallback } from './lyrics-lookup';
 import { LyricsWindowController } from './lyrics-window';
 import { MainWindowController } from './main-window';
 import { MiniPlayerController } from './mini-player-window';
@@ -206,6 +207,7 @@ async function bootstrap(): Promise<void> {
   let lastSyncedLyricsSettings: LyricsSettings | null = null;
   const lyricsLinesCache = new Map<string, LyricLine[]>();
   const lyricsFetchInFlight = new Map<string, Promise<LyricLine[]>>();
+  const lyricsLookupCache = new Map<string, string>();
   let activeMode: SurfaceMode = 'main';
 
   let mainWindowController!: MainWindowController;
@@ -579,6 +581,10 @@ async function bootstrap(): Promise<void> {
     const trackKey = `${title}\u0001${artist}`;
 
     const lrcUrl = normalizeMiguLyricsUrl(raw.lrcUrl);
+    const songId =
+      typeof raw.songId === 'string'
+        ? raw.songId.trim().slice(0, 64)
+        : '';
     const rawLrcCandidate =
       typeof raw.rawLrc === 'string' ? raw.rawLrc : '';
     if (rawLrcCandidate.trim() && !lrcUrl) {
@@ -589,10 +595,74 @@ async function bootstrap(): Promise<void> {
     const rawLrc = lrcUrl
       ? rawLrcCandidate.slice(0, MAX_LYRICS_RAW_BYTES)
       : '';
-    const signature = [trackKey, title, artist, lrcUrl, rawLrc].join('\u0001');
+    const signature = [trackKey, title, artist, songId, lrcUrl, rawLrc].join('\u0001');
     if (signature === lastBridgeLyricsKey) return;
     lastBridgeLyricsKey = signature;
     const requestId = ++lyricsRequestSeq;
+
+    const loadLinesFromUrl = (resolvedUrl: string): void => {
+      const cached = lyricsLinesCache.get(resolvedUrl);
+      if (cached) {
+        setLyricsState({
+          trackKey,
+          title,
+          artist,
+          lrcUrl: resolvedUrl,
+          status: cached.length > 0 ? 'ready' : 'empty',
+          lines: cached.map((line) => ({ ...line })),
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+      setLyricsState({
+        trackKey,
+        title,
+        artist,
+        lrcUrl: resolvedUrl,
+        status: 'loading',
+        lines: [],
+        updatedAt: Date.now(),
+      });
+      void fetchLyricsLines(resolvedUrl)
+        .then((lines) => {
+          if (requestId !== lyricsRequestSeq) return;
+          if (
+            lyricsState.trackKey !== trackKey ||
+            lyricsState.lrcUrl !== resolvedUrl
+          ) {
+            return;
+          }
+          setLyricsState({
+            trackKey,
+            title,
+            artist,
+            lrcUrl: resolvedUrl,
+            status: lines.length > 0 ? 'ready' : 'empty',
+            lines,
+            updatedAt: Date.now(),
+          });
+        })
+        .catch((error: unknown) => {
+          if (requestId !== lyricsRequestSeq) return;
+          lastBridgeLyricsKey = '';
+          if (
+            lyricsState.trackKey !== trackKey ||
+            lyricsState.lrcUrl !== resolvedUrl
+          ) {
+            return;
+          }
+          console.warn('[MiguDesktop] Failed to fetch Migu lyrics:', error);
+          setLyricsState({
+            trackKey,
+            title,
+            artist,
+            lrcUrl: resolvedUrl,
+            status: 'empty',
+            lines: [],
+            updatedAt: Date.now(),
+          });
+        });
+    };
 
     if (rawLrc.trim()) {
       const lines = parseLrc(rawLrc);
@@ -609,61 +679,26 @@ async function bootstrap(): Promise<void> {
     }
 
     if (lrcUrl) {
-      const cached = lyricsLinesCache.get(lrcUrl);
-      if (cached) {
-        setLyricsState({
-          trackKey,
-          title,
-          artist,
-          lrcUrl,
-          status: cached.length > 0 ? 'ready' : 'empty',
-          lines: cached.map((line) => ({ ...line })),
-          updatedAt: Date.now(),
-        });
+      loadLinesFromUrl(lrcUrl);
+      return;
+    }
+
+    const lookupCacheKey = `${trackKey}\u0001${songId}`;
+    if (lyricsLookupCache.has(lookupCacheKey)) {
+      const cachedUrl = lyricsLookupCache.get(lookupCacheKey) ?? '';
+      if (cachedUrl) {
+        loadLinesFromUrl(cachedUrl);
         return;
       }
       setLyricsState({
         trackKey,
         title,
         artist,
-        lrcUrl,
-        status: 'loading',
+        lrcUrl: '',
+        status: 'empty',
         lines: [],
         updatedAt: Date.now(),
       });
-      void fetchLyricsLines(lrcUrl)
-        .then((lines) => {
-          if (requestId !== lyricsRequestSeq) return;
-          if (lyricsState.trackKey !== trackKey || lyricsState.lrcUrl !== lrcUrl) {
-            return;
-          }
-          setLyricsState({
-            trackKey,
-            title,
-            artist,
-            lrcUrl,
-            status: lines.length > 0 ? 'ready' : 'empty',
-            lines,
-            updatedAt: Date.now(),
-          });
-        })
-        .catch((error: unknown) => {
-          if (requestId !== lyricsRequestSeq) return;
-          lastBridgeLyricsKey = '';
-          if (lyricsState.trackKey !== trackKey || lyricsState.lrcUrl !== lrcUrl) {
-            return;
-          }
-          console.warn('[MiguDesktop] Failed to fetch Migu lyrics:', error);
-          setLyricsState({
-            trackKey,
-            title,
-            artist,
-            lrcUrl,
-            status: 'empty',
-            lines: [],
-            updatedAt: Date.now(),
-          });
-        });
       return;
     }
 
@@ -672,10 +707,52 @@ async function bootstrap(): Promise<void> {
       title,
       artist,
       lrcUrl: '',
-      status: 'empty',
+      status: 'loading',
       lines: [],
       updatedAt: Date.now(),
     });
+    void resolveMiguLyricsUrlFallback({
+      title,
+      artist,
+      songId: songId || undefined,
+      fetch: (url, init) => appSession.fetch(url, init),
+    })
+      .then((fallbackUrl) => {
+        if (requestId !== lyricsRequestSeq) return;
+        if (lyricsState.trackKey !== trackKey) return;
+        if (fallbackUrl) {
+          lyricsLookupCache.set(lookupCacheKey, fallbackUrl);
+          if (lyricsLookupCache.size > 120) {
+            const oldest = lyricsLookupCache.keys().next().value;
+            if (typeof oldest === 'string') lyricsLookupCache.delete(oldest);
+          }
+          loadLinesFromUrl(fallbackUrl);
+          return;
+        }
+        setLyricsState({
+          trackKey,
+          title,
+          artist,
+          lrcUrl: '',
+          status: 'empty',
+          lines: [],
+          updatedAt: Date.now(),
+        });
+      })
+      .catch(() => {
+        if (requestId !== lyricsRequestSeq) return;
+        lastBridgeLyricsKey = '';
+        if (lyricsState.trackKey !== trackKey) return;
+        setLyricsState({
+          trackKey,
+          title,
+          artist,
+          lrcUrl: '',
+          status: 'empty',
+          lines: [],
+          updatedAt: Date.now(),
+        });
+      });
   }
 
   function enterMiniMode(): void {
@@ -970,6 +1047,7 @@ async function bootstrap(): Promise<void> {
         applyPlaybackUpdate(createIdlePlaybackState());
         lyricsRequestSeq += 1;
         lastBridgeLyricsKey = '';
+        lyricsLookupCache.clear();
         setLyricsState(createIdleLyricsState());
         return { success: true };
       } catch (error) {

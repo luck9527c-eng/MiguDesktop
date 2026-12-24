@@ -49,6 +49,9 @@ describe('migu-bridge DOM metadata observer', () => {
     expect(bridgeSource).toContain('{ capture: true, passive: true }');
     expect(bridgeSource).not.toContain('audioFormatsBySongId');
     expect(bridgeSource).not.toContain('audioFormatsByTrack');
+    expect(bridgeSource).toContain("'singerList'");
+    expect(bridgeSource).toContain('record.lyricUrl');
+    expect(bridgeSource).toContain('isMiguAssetHost');
 
     const miniPreload = fs.readFileSync(
       path.resolve(process.cwd(), 'src/preload/mini-player-preload.ts'),

@@ -116,6 +116,7 @@ export interface BridgeLyricsPayload {
   trackKey: string;
   title: string;
   artist: string;
+  songId?: string;
   lrcUrl: string;
   rawLrc: string;
 }

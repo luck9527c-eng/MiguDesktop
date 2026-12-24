@@ -158,7 +158,7 @@ function installMainWorldBridge(token: string): void {
   let lastStateKey = '';
   let lastMetadataKey = '';
   let lastPositionKey = '';
-  const LRC_TIME_PATTERN = /\[\d{1,3}:\d{1,2}(?:\.\d{1,3})?\]/;
+  const LRC_TIME_PATTERN = /\[\d{1,3}:\d{1,2}(?:[.:]\d+)?\]/;
   type ToneFlag = 'PQ' | 'HQ' | 'SQ' | 'ZQ24';
   let preferredAudioQuality: ToneFlag = 'PQ';
   const TONE_ORDER: ToneFlag[] = ['ZQ24', 'SQ', 'HQ', 'PQ'];
@@ -293,6 +293,7 @@ function installMainWorldBridge(token: string): void {
 
   const readArtist = (record: Record<string, unknown>): string => {
     for (const key of [
+      'singerList',
       'singerName',
       'singerNames',
       'singers',
@@ -838,7 +839,15 @@ function installMainWorldBridge(token: string): void {
     }
     const record = value as Record<string, unknown>;
     const rawLrcUrl =
-      typeof record.lrcUrl === 'string' ? record.lrcUrl.trim() : '';
+      typeof record.lrcUrl === 'string' && record.lrcUrl.trim()
+        ? record.lrcUrl.trim()
+        : typeof record.lyricUrl === 'string' && record.lyricUrl.trim()
+          ? record.lyricUrl.trim()
+          : typeof record.lrcurl === 'string' && record.lrcurl.trim()
+            ? record.lrcurl.trim()
+            : typeof record.lyricurl === 'string' && record.lyricurl.trim()
+              ? record.lyricurl.trim()
+              : '';
     if (rawLrcUrl) {
       const lrcUrl = normalizeAllowedResourceUrl(rawLrcUrl);
       if (lrcUrl) {
@@ -861,6 +870,9 @@ function installMainWorldBridge(token: string): void {
     for (const key of Object.keys(record)) {
       if (
         key === 'lrcUrl' ||
+        key === 'lyricUrl' ||
+        key === 'lrcurl' ||
+        key === 'lyricurl' ||
         key === 'lyric' ||
         key === 'lyrics' ||
         key === 'base64' ||
@@ -961,23 +973,7 @@ function installMainWorldBridge(token: string): void {
           : '';
       const baseContentType =
         contentType.split(';')[0]?.trim().toLowerCase() || '';
-      if (
-        /^(?:audio|video|image)\//.test(baseContentType) ||
-        baseContentType.includes('octet-stream')
-      ) {
-        return;
-      }
-      const contentLengthRaw =
-        response.headers && typeof response.headers.get === 'function'
-          ? response.headers.get('content-length')
-          : '';
-      const contentLength = contentLengthRaw
-        ? Number(contentLengthRaw)
-        : Number.NaN;
-      if (
-        Number.isFinite(contentLength) &&
-        contentLength > MAX_NETWORK_INSPECT_BYTES
-      ) {
+      if (/^(?:audio|video|image)\//.test(baseContentType)) {
         return;
       }
       let host = '';
@@ -986,11 +982,33 @@ function installMainWorldBridge(token: string): void {
       } catch {
         host = '';
       }
+      const isOctetStream = baseContentType.includes('octet-stream');
+      const isMiguAssetHost =
+        host === 'd.musicapp.migu.cn' || host.endsWith('.migu.cn');
+      // Migu OSS serves plaintext .lrc files with Content-Type: application/octet-stream.
+      // Allow small octet-stream payloads from Migu hosts while skipping large binary media.
+      if (isOctetStream && !isMiguAssetHost) {
+        return;
+      }
+      const maxInspectBytes = isOctetStream
+        ? MAX_LYRICS_RAW_BYTES_LOCAL
+        : MAX_NETWORK_INSPECT_BYTES;
+      const contentLengthRaw =
+        response.headers && typeof response.headers.get === 'function'
+          ? response.headers.get('content-length')
+          : '';
+      const contentLength = contentLengthRaw
+        ? Number(contentLengthRaw)
+        : Number.NaN;
+      if (Number.isFinite(contentLength) && contentLength > maxInspectBytes) {
+        return;
+      }
       const likelyJson =
         /json/i.test(contentType) || /by-songids/i.test(absoluteUrl);
       const likelyText =
         /text|json|plain|xml/i.test(contentType) ||
-        host === 'd.musicapp.migu.cn';
+        host === 'd.musicapp.migu.cn' ||
+        (isOctetStream && isMiguAssetHost);
       if (!likelyJson && !likelyText) return;
       const readBody = async (): Promise<void> => {
         const clone = response.clone();
@@ -1004,7 +1022,7 @@ function installMainWorldBridge(token: string): void {
             const { done, value } = await reader.read();
             if (done) break;
             if (!value || value.byteLength === 0) continue;
-            if (total + value.byteLength > MAX_NETWORK_INSPECT_BYTES) {
+            if (total + value.byteLength > maxInspectBytes) {
               try {
                 await reader.cancel();
               } catch {
@@ -1224,12 +1242,25 @@ function installMainWorldBridge(token: string): void {
                     : '';
                 const baseContentType =
                   contentType.split(';')[0]?.trim().toLowerCase() || '';
-                if (
-                  /^(?:audio|video|image)\//.test(baseContentType) ||
-                  baseContentType.includes('octet-stream')
-                ) {
+                if (/^(?:audio|video|image)\//.test(baseContentType)) {
                   return;
                 }
+                const isOctetStream = baseContentType.includes('octet-stream');
+                let xhrHost = '';
+                try {
+                  xhrHost = new URL(url, location.href).hostname.toLowerCase();
+                } catch {
+                  xhrHost = '';
+                }
+                const isMiguAssetHost =
+                  xhrHost === 'd.musicapp.migu.cn' ||
+                  xhrHost.endsWith('.migu.cn');
+                if (isOctetStream && !isMiguAssetHost) {
+                  return;
+                }
+                const maxInspectBytes = isOctetStream
+                  ? MAX_LYRICS_RAW_BYTES_LOCAL
+                  : MAX_NETWORK_INSPECT_BYTES;
                 const contentLengthRaw =
                   typeof xhr.getResponseHeader === 'function'
                     ? xhr.getResponseHeader('content-length')
@@ -1239,7 +1270,7 @@ function installMainWorldBridge(token: string): void {
                   : Number.NaN;
                 if (
                   Number.isFinite(contentLength) &&
-                  contentLength > MAX_NETWORK_INSPECT_BYTES
+                  contentLength > maxInspectBytes
                 ) {
                   return;
                 }
@@ -2646,6 +2677,7 @@ function artistValue(value: unknown): string {
 
 function artistFromRecord(record: Record<string, unknown>): string {
   for (const key of [
+    'singerList',
     'singerName',
     'singerNames',
     'singers',
@@ -3104,14 +3136,30 @@ function attemptSendLyrics(allowEmpty: boolean): boolean {
   if (!lrcUrl) rawLrc = '';
 
   if (!lrcUrl && !rawLrc && !allowEmpty) return false;
+  const audioEntry = getCurrentAudioCatalogEntry();
+  const resolvedSongId =
+    (persistedSongId &&
+    (!lyricsCatalogById.get(persistedSongId) ||
+      entryMatchesTrack(
+        lyricsCatalogById.get(persistedSongId)!,
+        title,
+        artist,
+        normalizeLyricsLookup,
+      ))
+      ? persistedSongId
+      : '') ||
+    audioEntry?.songId ||
+    '';
+
   const payload: BridgeLyricsPayload = {
     trackKey: `${title}\u0001${artist}`,
     title,
     artist,
+    songId: resolvedSongId || undefined,
     lrcUrl: lrcUrl || '',
     rawLrc: rawLrc || '',
   };
-  const signature = `${payload.trackKey}\u0001${payload.lrcUrl}\u0001${payload.rawLrc}`;
+  const signature = `${payload.trackKey}\u0001${payload.songId ?? ''}\u0001${payload.lrcUrl}\u0001${payload.rawLrc}`;
   if (signature === lastBridgeLyricsSignature) {
     if (lyricsEmptyFallbackTimer !== null) {
       window.clearTimeout(lyricsEmptyFallbackTimer);
@@ -3176,7 +3224,11 @@ function handleLyricsForPlaybackState(state: PlaybackState): void {
 function extractPersistedLyricsEntry(
   record: Record<string, unknown>,
 ): LyricsCatalogEntry | null {
-  const lrcUrl = normalizeLyricsResourceUrl(record.lrcUrl);
+  const lrcUrl =
+    normalizeLyricsResourceUrl(record.lrcUrl) ||
+    normalizeLyricsResourceUrl(record.lyricUrl) ||
+    normalizeLyricsResourceUrl(record.lrcurl) ||
+    normalizeLyricsResourceUrl(record.lyricurl);
   if (!lrcUrl) return null;
   return {
     songId: scalarValue(
@@ -3212,7 +3264,7 @@ function scanPersistedLyricsState(force = false): void {
       if (
         !raw ||
         raw.length > 1_500_000 ||
-        !/lrc|song|music|player|play|current|pinia|store|persist/i.test(raw)
+        !/lrc|lyric|song|music|player|play|current|pinia|store|persist/i.test(raw)
       ) {
         persistedStorageMemo.delete(key);
         continue;
