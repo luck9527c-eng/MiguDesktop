@@ -71,5 +71,11 @@ describe('migu-bridge DOM metadata observer', () => {
     expect(bridgeSource).toContain('lastListenAudioUrl');
     expect(bridgeSource).toContain('pendingRawLyrics.consumed');
     expect(bridgeSource).toContain('batchSnapshot');
+    expect(bridgeSource).toContain('installSdkPlayerGuard');
+    expect(bridgeSource).toContain('resolveTrackMetaForMediaSrc');
+    expect(bridgeSource).toContain('normalizeAudioStreamUrl');
+    expect(bridgeSource).toContain('raw.title.trim().length > 0');
+    expect(bridgeSource).toContain('hasTrackSwitchedAway');
+    expect(bridgeSource).not.toContain('dispatchKeyboardFallback(');
   });
 });
